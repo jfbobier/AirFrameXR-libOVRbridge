@@ -45,18 +45,17 @@
 #include <d3d11_4.h>
 #include <dxgi1_4.h>
 
-static double EnvDouble(const char* n, double def) { char* v = nullptr; size_t len = 0; double r = def; if (_dupenv_s(&v, &len, n) == 0 && v) { r = atof(v); } free(v); return r; }
-static bool EnvSet(const char* n) { char* v = nullptr; size_t len = 0; const bool set = _dupenv_s(&v, &len, n) == 0 && v; free(v); return set; }
 
 
 using namespace airframexr_ipc;
 
-// Logging. General log: <package root>\logs\AirFrameXR.log (the DLL sits in <root>\bin), appended by every AirFrameXR component (one WriteFile per
-// line, so the host and several games can share it): game start/exit and errors only. Debug log (verbose): OVRSHIM_LOG = path
+// Logging. General log: <package root>\logs\AirFrameXR.log (the DLL sits in <root>\bin): game start/exit and errors only. With a host alive the
+// lines travel through the IPC block's log ring and the host's writer thread owns the file; with no host the shim appends the line itself
+// (one WriteFile per line, so several games can share the file). Debug log (verbose): OVRSHIM_LOG = path
 // (harness), else shim_<exe>_<pid>.log in the host's debug session folder, which the shim learns through the IPC block; lines
 // logged before that are kept in memory and written once the folder is known.
 // Compile-time telemetry flag: the per-frame trace (shim_frames.csv), the pose-match diagnostics and the bookkeeping behind them cost CPU
-// on every frame. Release builds define AIRFRAMEXR_RELEASE (tools/remote/stage11_ovrshim.ps1 via CL, run.py build --release) and drop them.
+// on every frame. Release builds define AIRFRAMEXR_RELEASE (tools/remote/build_shim.ps1 via CL, run.py build --release) and drop them.
 #ifndef AIRFRAMEXR_RELEASE
 #define AIRFRAMEXR_TELEMETRY 1
 #endif
@@ -70,6 +69,16 @@ namespace shimlog {
     static std::wstring g_debugDir;
     static bool g_dirKnown = false;   // the host told us (debug on with a folder, or off)
     static std::atomic<bool> g_debugActive{false}; // debug logging on (read per frame without the lock: the duplicate-frame count only runs then)
+    // Can a Debug() line still reach a file? Yes while OVRSHIM_LOG or the session file is open, and before the host has said whether debug is on (the first
+    // 200 lines are kept for the session file). No once the host said "off" (or the session file could not be opened) with no OVRSHIM_LOG, or once
+    // those 200 lines are kept and still nobody said: from then on a line would be formatted, queued and thrown away. Written under g_mutex
+    // (UpdateSinkLocked), read without it by Debug() and by the per-frame callers that build a line's arguments (DebugSink()).
+    // Invariant: false only in states where Debug() below would drop the line, so the guard changes nothing that is written.
+    static std::atomic<bool> g_debugSink{true};
+    static void UpdateSinkLocked() {
+        g_debugSink.store(g_env || g_session || (!g_dirKnown && g_pending.size() < 200), std::memory_order_relaxed);
+    }
+    static bool DebugSink() { return g_debugSink.load(std::memory_order_relaxed); }
 
     static std::string Now() {
         SYSTEMTIME t;
@@ -138,8 +147,52 @@ namespace shimlog {
         return now != 0 && (t - changed) < 2000;
     }
 
-    // One line into the ring. True when the ring took it (or counted it as dropped: a full ring is the host not draining, the file would not help).
-    static bool Push(uint32_t level, const char* comp, const std::string& stamp, const std::string& text) {
+    // A line of the general log is one ring slot: LogSlot::text holds kSlotText characters. A longer message goes out as several consecutive
+    // lines (same level, component and stamp), cut at a space near the limit, each continuation starting with "... " (H3: the "game start" line
+    // and the VR guard's warning lost their end, the warning its "Turn it off: ..." advice).
+    static constexpr size_t kSlotText = sizeof(airframexr_ipc::LogSlot::text) - 1;
+    static constexpr char kContinuation[] = "... ";
+    static constexpr size_t kMaxPieces = 24;   // Format() gives at most 2047 characters and a piece is at least 2/3 of a slot: 17 at most
+    struct Piece {
+        size_t off, len;
+    };
+
+    // Cuts `msg` into the pieces the ring's slots hold. A piece ends at the last space of its final third when there is one (the space is
+    // dropped), else at the limit, never inside a UTF-8 sequence (a path with accents). Invariant: every piece fits its slot with its prefix
+    // (the first kSlotText characters, a continuation kSlotText - 4), the pieces are in order and cover the message except the spaces cut at.
+    static size_t SplitForRing(const std::string& msg, Piece* out) {
+        size_t n = 0, pos = 0;
+        const size_t size = msg.size();
+        do {
+            const size_t room = n == 0 ? kSlotText : kSlotText - (sizeof(kContinuation) - 1);
+            size_t len = size - pos, next = size;
+            if (len > room && n + 1 < kMaxPieces) {
+                const size_t limit = pos + room;   // the first character that does not fit (limit < size here)
+                size_t sp = limit;
+                while (sp > pos + room * 2 / 3 && msg[sp] != ' ') {
+                    sp--;
+                }
+                if (msg[sp] == ' ') {
+                    len = sp - pos;
+                    next = sp + 1;
+                } else {
+                    size_t cut = limit;
+                    while (cut > pos + 1 && ((unsigned char)msg[cut] & 0xC0) == 0x80) {
+                        cut--;
+                    }
+                    len = cut - pos;
+                    next = cut;
+                }
+            }
+            out[n++] = {pos, len};
+            pos = next;
+        } while (pos < size && n < kMaxPieces);
+        return n;
+    }
+
+    // One message into the ring, as the consecutive lines `pieces` describe (one lock for all of them, so no other producer's line lands in
+    // between). True when the ring took it (or counted it as dropped: a full ring is the host not draining, the file would not help).
+    static bool Push(uint32_t level, const char* comp, const std::string& stamp, const std::string& msg, const Piece* pieces, size_t count) {
         if (!HostDraining()) return false;
         airframexr_ipc::LogRing& r = *g_ring;
         const uint32_t me = GetTickCount() | 1u;
@@ -150,17 +203,20 @@ namespace shimlog {
             if (exp != 0 && spin % 256 == 255 && (GetTickCount() - (exp & ~1u)) > 50 && r.lock.compare_exchange_strong(exp, me)) { locked = true; break; }   // a dead owner
             YieldProcessor();
         }
-        if (!locked) { r.dropped.fetch_add(1); return true; }
-        const uint32_t e = r.enq.load(std::memory_order_relaxed);
-        if (e - r.deq.load(std::memory_order_acquire) >= airframexr_ipc::kLogSlots) {
-            r.dropped.fetch_add(1);
-        } else {
+        if (!locked) { r.dropped.fetch_add((uint32_t)count); return true; }
+        for (size_t k = 0; k < count; k++) {
+            const uint32_t e = r.enq.load(std::memory_order_relaxed);
+            if (e - r.deq.load(std::memory_order_acquire) >= airframexr_ipc::kLogSlots) {
+                r.dropped.fetch_add(1);
+                continue;
+            }
             airframexr_ipc::LogSlot& s = r.slot[e % airframexr_ipc::kLogSlots];
             s.pid = GetCurrentProcessId();
             s.level = level;
             strncpy_s(s.stamp, sizeof(s.stamp), stamp.c_str(), _TRUNCATE);
             strncpy_s(s.comp, sizeof(s.comp), comp, _TRUNCATE);
-            strncpy_s(s.text, sizeof(s.text), text.c_str(), _TRUNCATE);
+            // the piece with its prefix; snprintf cuts at the slot's size and terminates (only a piece beyond kMaxPieces could be longer)
+            snprintf(s.text, sizeof(s.text), "%s%.*s", k ? kContinuation : "", (int)pieces[k].len, msg.c_str() + pieces[k].off);
             r.enq.store(e + 1, std::memory_order_release);
         }
         r.lock.store(0, std::memory_order_release);
@@ -168,15 +224,18 @@ namespace shimlog {
     }
 
     static void General(const char* level, const char* fmt, ...) {
+        const uint32_t lvl = _stricmp(level, "ERROR") == 0 ? 0u : _stricmp(level, "WARN") == 0 ? 1u : 2u;
+        if (lvl > HostLevel()) return;   // before the line is formatted (ipc.h logLevel)
         va_list a;
         va_start(a, fmt);
         const std::string msg = Format(fmt, a);
         va_end(a);
         const std::string who = "shim:" + Utf8(ExeName());
-        const uint32_t lvl = _stricmp(level, "ERROR") == 0 ? 0u : _stricmp(level, "WARN") == 0 ? 1u : 2u;
-        if (lvl > HostLevel()) return;
-        if (Push(lvl, who.c_str(), Now(), msg)) return;
-        // no host to take it (the game runs alone, or the host is gone): the line is appended to the file here, one WriteFile
+        const std::string stamp = Now();
+        Piece pieces[kMaxPieces];
+        const size_t count = SplitForRing(msg, pieces);
+        if (Push(lvl, who.c_str(), stamp, msg, pieces, count)) return;
+        // no host to take it (the game runs alone, or the host is gone): the line is appended to the file here, whole, one WriteFile
         static const std::wstring path = [] {
             // the DLL sits in <package>\bin\: the logs are in the package root
             std::wstring root = DllDir();
@@ -189,7 +248,7 @@ namespace shimlog {
         if (lv.size() < 5) {
             lv.append(5 - lv.size(), ' ');
         }
-        const std::string line = Now() + " [" + who + "] " + lv + " " + msg + "\r\n";
+        const std::string line = stamp + " [" + who + "] " + lv + " " + msg + "\r\n";
         HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
@@ -210,6 +269,7 @@ namespace shimlog {
         if (n > 0 && n < MAX_PATH && strcmp(path, "0") != 0) {
             fopen_s(&g_env, path, "a");
         }
+        UpdateSinkLocked();
     }
 
     static bool DebugActive() { return g_debugActive.load(std::memory_order_relaxed); }
@@ -246,6 +306,7 @@ namespace shimlog {
             fflush(g_session);
         }
         g_pending.clear();
+        UpdateSinkLocked();
     }
 
     // The debug log is written by a thread of its own (no disk write, and no lock held across one, on the game's threads): Debug() formats the line and
@@ -277,6 +338,10 @@ namespace shimlog {
     }
 
     static void Debug(const char* fmt, ...) {
+        // H2: with nothing to take the line (g_debugSink) there is no lock, no formatting, no queue and no wake of the writer thread
+        if (!DebugSink()) {
+            return;
+        }
         std::lock_guard lock(g_mutex);
         InitEnvLocked();
         va_list a;
@@ -288,6 +353,7 @@ namespace shimlog {
         if (!g_writerStarted) { g_writerStarted = true; std::thread(WriterLoop).detach(); }
         if (!g_dirKnown && !g_env) {
             if (g_pending.size() < 200) g_pending.push_back(line); // until the host says whether debug is on
+            UpdateSinkLocked();   // the 200th kept line closes the sink until the host says
             return;
         }
         if (g_queue.size() >= 8192) { g_queueDropped++; return; }
@@ -296,18 +362,38 @@ namespace shimlog {
     }
 
     // Per-frame trace (follow-the-frames harness): one CSV line per published frame, in the debug session folder
-    // (shim_frames_<exe>_<pid>.csv) or at OVRSHIM_FRAME_CSV. Times are shim clock seconds.
-    static void FrameCsv(const char* line) {
+    // (shim_frames_<exe>_<pid>.csv) or at OVRSHIM_FRAME_CSV. Times are shim clock seconds. Telemetry builds only.
 #ifdef AIRFRAMEXR_TELEMETRY
+    // H2: where the trace stands, readable without the lock, so that a frame formats its row only when a file can take it.
+    // g_csvFile: 0 = not opened yet, 1 = open, 2 = the one attempt failed (final, as before: no second attempt).
+    // g_csvEnv: OVRSHIM_FRAME_CSV, read once (it was read on every frame while no file was open): 0 = not read yet, 1 = not set, 2 = set.
+    static std::atomic<int> g_csvFile{0};
+    static std::atomic<int> g_csvEnv{0};
+
+    // Would FrameCsv() write (or open the file for) a row now? Invariant: false only where FrameCsv() below would neither write nor open:
+    // the attempt failed, or no file is open, the variable is not set and there is no debug session folder (g_debugActive is exactly
+    // "g_dirKnown and a folder", SetDebugDir).
+    static bool FrameCsvWanted() {
+        const int f = g_csvFile.load(std::memory_order_relaxed);
+        if (f != 0) {
+            return f == 1;
+        }
+        return g_csvEnv.load(std::memory_order_relaxed) != 1 || g_debugActive.load(std::memory_order_relaxed);
+    }
+
+    static void FrameCsv(const char* line) {
         static FILE* f = nullptr;
         static bool tried = false;
         static int pending = 0;
+        static char envPath[MAX_PATH];
         std::lock_guard lock(g_mutex);
         if (!f && !tried) {
-            char path[MAX_PATH];
-            const DWORD n = GetEnvironmentVariableA("OVRSHIM_FRAME_CSV", path, MAX_PATH);
-            if (n > 0 && n < MAX_PATH) {
-                fopen_s(&f, path, "w");
+            if (g_csvEnv.load(std::memory_order_relaxed) == 0) {
+                const DWORD n = GetEnvironmentVariableA("OVRSHIM_FRAME_CSV", envPath, MAX_PATH);
+                g_csvEnv.store(n > 0 && n < MAX_PATH ? 2 : 1, std::memory_order_relaxed);
+            }
+            if (g_csvEnv.load(std::memory_order_relaxed) == 2) {
+                fopen_s(&f, envPath, "w");
                 tried = true;
             } else if (g_dirKnown && !g_debugDir.empty()) {
                 wchar_t name[64];
@@ -321,8 +407,9 @@ namespace shimlog {
                 tried = true;
             }
             if (f) {
-                fputs("counter,slot,client_ts,display_time,t_release,t_read,t_sample_arrive,predicted,repeated,t_submit,t_compose_start,t_publish,qx,qy,qz,qw,sqx,sqy,sqz,sqw,spx,spy,spz,lpx,lpy,lpz\n", f);
+                fputs("counter,slot,client_ts,display_time,t_release,t_read,t_sample_arrive,t_submit,t_compose_start,t_publish,qx,qy,qz,qw,sqx,sqy,sqz,sqw,spx,spy,spz,lpx,lpy,lpz\n", f);
             }
+            g_csvFile.store(f ? 1 : tried ? 2 : 0, std::memory_order_relaxed);
         }
         if (f) {
             fputs(line, f);
@@ -331,10 +418,8 @@ namespace shimlog {
                 pending = 0;
             }
         }
-#else
-        (void)line;
-#endif
     }
+#endif
 } // namespace shimlog
 
 #define ShimLog shimlog::Debug
@@ -342,7 +427,6 @@ namespace shimlog {
 // what the frame trace records about a frame, gathered at submit and completed at publish
 struct FrameTraceRow {
     double displayTime{0}, tRead{0}, tArrive{0}, tSubmit{0};
-    int predicted{0}, repeated{0};
     float q[4]{0, 0, 0, 1};
     float sq[4]{0, 0, 0, 1}, sp[3]{0, 0, 0}, lp[3]{0, 0, 0}; // the host sample the game read (orientation, position) and the layer's eye-0 position
 };
@@ -350,13 +434,13 @@ struct FrameTraceRow {
 // VDXR's own extension flags (virtualdesktop-openxr/OVR_Ext.h): layer shown to one eye only.
 static constexpr int kLayerFlagDisableLeft = 0x100000;
 static constexpr int kLayerFlagDisableRight = 0x200000;
-// The AirFrameXR fork of VDXR (OVR_Ext.h there), only when ovrshim_Capabilities reports bit 0: the layer's swapchain is a texture
+// The fork's experiment branch airframexr-slices (its OVR_Ext.h; not the shipped airframexr branch), only when ovrshim_Capabilities reports bit 0: the layer's swapchain is a texture
 // array read in place (no copy of slices above 0 into a second swapchain); eye e reads slice (Flags >> (24 + 4 e)) & 0xF, a quad
 // or cylinder the eye-0 field. Without the flag every slice is 0.
 static constexpr unsigned kLayerFlagArraySlices = 0x400000;
 // the shaders' cbuffer offsets of the slice field (fxc reflection of ReprojectPS.hlsl / LayerPS.hlsl, 2026-11-18)
 static_assert(offsetof(ConstantsBuffer, slice) == 116, "ConstantsBuffer layout must match ReprojectPS.hlsl");
-static_assert(offsetof(LayerConstants, slice) == 276, "LayerConstants layout must match LayerPS.hlsl");
+static_assert(offsetof(LayerConstants, slice) == 272, "LayerConstants layout must match LayerPS.hlsl");
 static UINT LayerSlice(unsigned flags, int eye, const ovrTextureSwapChainDesc& d) {
     if (!(flags & kLayerFlagArraySlices)) {
         return 0;
@@ -371,12 +455,21 @@ extern "C" __declspec(dllexport) uint32_t __cdecl ovrshim_Capabilities() {
 // (xrWaitFrame returned, xrBeginFrame) and whether a submit holds a newly released picture or resubmits the last one.
 // The AirFrameXR fork of VDXR (virtualdesktop-openxr/airframexr_trace.h, deps.lock.json) resolves ovrshim_Trace from this
 // DLL and calls it from the app's xrWaitFrame / xrBeginFrame / xrEndFrame; stock VDXR and libOVR games never call it.
-// Diagnostic only for now: counted and printed with the pacing lines, no behaviour depends on it. Times are OVR seconds.
+// Counted and printed with the pacing lines; the frame-identity arms 1 to 3 (ipc labIdentity; 3 is the default, SubmitFrame) also decide with the
+// facts taken since the previous submit; arm 0 decides nothing with them. Times are OVR seconds.
 namespace vdxrinfo {
     enum Kind : int { WaitFrameReturn = 1, BeginFrame = 2, EndFrame = 4, FrameContent = 8, FrameCopies = 9 };
     struct Stats {
         uint64_t calls{0}, frames{0}, resubmits{0}, slices{0}, released{0}, copied{0}, unchanged{0}, discarded{0};
         std::vector<float> waitToEndMs, beginToEndMs; // since the last pacing line
+    };
+    // FrameContent facts since the shim's previous submit, paired with the next submit by arrival order: the fork sends them before the
+    // frame goes to its submit (on the app thread, or before the layers go to its async submission thread), and ovr_EndFrame does not
+    // pass the frame index on to the driver. count != 1 at a submit is counted (identity line): 0 = no facts (stock VDXR, a libOVR game,
+    // a layer VDXR rejected), 2+ = the async thread fell a frame behind.
+    struct Facts {
+        uint32_t count{0};
+        double released{0.0};
     };
     struct Frame {
         long long id{-1};
@@ -384,7 +477,15 @@ namespace vdxrinfo {
     };
     static std::mutex g_mutex;
     static Stats g_stats;
+    static Facts g_facts;
     static Frame g_frames[8]; // frames in flight by id (an app may wait for frame N+1 before it ends N)
+
+    static Facts TakeFacts() {
+        std::lock_guard lock(g_mutex);
+        const Facts f = g_facts;
+        g_facts = Facts{};
+        return f;
+    }
 
     static Frame& Slot(long long id) {
         Frame& f = g_frames[(unsigned long long)id % 8];
@@ -425,6 +526,8 @@ extern "C" __declspec(dllexport) void __cdecl ovrshim_Trace(int kind, long long 
         g_stats.resubmits += (a == 0.0 && b > 0.0) ? 1 : 0;
         g_stats.released += (uint64_t)a;
         g_stats.slices += (uint64_t)b;
+        g_facts.count++;
+        g_facts.released += a;
         break;
     case FrameCopies: // a = slices copied into a second OVR swapchain (array slice > 0, MSAA), b = copies skipped (unchanged)
         g_stats.copied += (uint64_t)a;
@@ -529,7 +632,9 @@ namespace {
                 // the flag is shared by every app of the session: an app that was told to leave (the desktop mirror, when a game starts) must not clear it
                 // for the app that took over (that one wrote its own name into appExe)
                 if (_wcsicmp(m_ipc.state->shim.appExe, shimlog::ExeName().c_str()) == 0) m_ipc.state->shim.shimAlive = 0;
-                shimlog::General("INFO", "game exit: %llu frames", (unsigned long long)m_framesSubmitted);
+                shimlog::General("INFO", "game exit: %llu frames; eyes mapped by their own poses in %llu submits (right eye newer %llu, angle mean %.3f max %.3f deg)",
+                                 (unsigned long long)m_framesSubmitted, (unsigned long long)m_eyeMapSubmits, (unsigned long long)m_eyeMapRightRef,
+                                 m_eyeMapSubmits ? m_eyeMapAngleSum / (double)m_eyeMapSubmits * 57.29578 : 0.0, m_eyeMapAngleMax * 57.29578);
             }
             airframexr_ipc::CloseIpc(m_ipc);
 
@@ -539,6 +644,7 @@ namespace {
         void SetSubmissionDevice(ID3D11Device* device) override {
             TraceLocalActivity(local);
             TraceLoggingWriteStart(local, "HostDriver_SetSubmissionDevice", TLPArg(device, "Device"));
+            VrGuardCheck("session");
 
             if (!m_submissionDevice) {
                 m_submissionDevice = device;
@@ -663,9 +769,6 @@ namespace {
                         long long advance = 1;
                         if (r == WAIT_OBJECT_0 && m_prevHostTickS > 0) {
                             advance = std::max<long long>(1, (long long)std::llround((tick - m_prevHostTickS) / interval));
-                            if (advance > 1) {
-                                m_vsyncCoalesced += advance - 1;
-                            }
                         }
                         if (r == WAIT_OBJECT_0) {
                             m_prevHostTickS = tick;
@@ -931,6 +1034,7 @@ namespace {
             {
                 std::unique_lock lock(m_swapchainMutex);
                 m_swapchains.insert(swapchain);
+                m_swapchainGen.fetch_add(1, std::memory_order_relaxed);
             }
 
             TraceLoggingWriteStop(local, "HostDriver_CreateSwapchain", TLPArg(swapchain, "Swapchain"));
@@ -946,6 +1050,7 @@ namespace {
             if (m_swapchains.erase(swapchain)) {
                 Swapchain* swapchainObject = (Swapchain*)swapchain;
                 delete swapchainObject;
+                m_swapchainGen.fetch_add(1, std::memory_order_relaxed);
             }
 
             TraceLoggingWriteStop(local, "HostDriver_DestroySwapchain");
@@ -1098,7 +1203,7 @@ namespace {
 
             std::unique_lock lock(m_frameMutex);
             // Wait when a future frame is being waited on, or when a frame was submitted since the last wait: VDXR's async
-            // submission thread asks for frame id `m_frameCompleted`, which can still be the previous id when the app
+            // submission thread asks for the frame id it completed last, which can still be the previous id when the app
             // finished its frame quickly, and skipping that wait let apps run past the display rate (97-111 fps at 90 Hz in
             // the first headset test), rendering frames that were never shown and loading the GPU the encoder shares.
             const bool submittedSinceWait = m_submittedSinceWait.exchange(false);
@@ -1106,7 +1211,7 @@ namespace {
             if (frameIndex <= m_lastWaitedFrame) {
                 m_waitRepeatedIndex++;
             }
-            // Game frame pacing fix (ipc dropDuplicateFrames): an app that waits again for every duplicate it submits (a VR mod: wait / begin /
+            // Maximum OpenXR compatibility mode (ipc dropDuplicateFrames): an app that waits again for every repeat it submits (a VR mod: wait / begin /
             // end for the frame, then a second wait / begin / end that only resubmits it) waits right after a real submit for that second
             // time (probe of 2026-10-28: 0 ms after a real submit, 10-15 ms after a duplicate). Those waits pace nothing: each returns at once,
             // takes no boundary and no release, so the real frame's wait is the only one paced (one step per real frame, and the fps lock counts
@@ -1122,7 +1227,7 @@ namespace {
                     m_lastWaitedFrame = std::max(m_lastWaitedFrame, frameIndex);
                 }
                 {
-                    std::lock_guard rq(m_releaseQueueMutex); // the dropped duplicate takes one release token (SubmitFrame), so this wait gives one
+                    std::lock_guard rq(m_releaseQueueMutex); // the repeat's submit takes one release token when it is published, so this wait gives one
                     m_releaseQueue.push_back(QpcSeconds());
                     while (m_releaseQueue.size() > 4) {
                         m_releaseQueue.pop_front();
@@ -1146,63 +1251,22 @@ namespace {
                     // boundary, one release per boundary. An app slower than a display period is released at once and free-runs:
                     // the host picks whatever frame is complete at each boundary and the headset repeats on the empty ones.
                     const double period = m_vsyncInterval;
-                    const double offset = m_ipc.state->host.boundaryOffsetMs * 0.001;
                     const double lead = m_appTimeS.load() + marginMs * 0.001;
                     // frame generation (ipc appPeriodMul): one release every `step` boundaries, the host fills the boundaries in between
                     const long long step = AppPeriodMul();
                     if (m_lastTargetBoundary == 0) {
                         m_lastTargetBoundary = m_lastSignaledVsync;
                     }
-                    // boundary j (counted in host ticks) is at m_latestTickS + (j - m_lastSignaledVsync) * period + offset
+                    // boundary j (counted in host ticks) is at m_latestTickS + (j - m_lastSignaledVsync) * period
                     auto boundaryTime = [&](long long j) {
-                        return m_latestTickS + (double)(j - m_lastSignaledVsync) * period + offset;
+                        return m_latestTickS + (double)(j - m_lastSignaledVsync) * period;
                     };
                     long long target = m_lastTargetBoundary + step;
                     double now = QpcSeconds();
                     while (boundaryTime(target) - lead < now - period * (double)step) {
                         target += step; // far behind (paused app, very long frame): skip boundaries more than a period in the past
                     }
-                    // Sample-arrival alignment: the client's tracking samples arrive once per period at some phase a after the
-                    // boundary before this release's boundary. A release just before that arrival reads a sample one period old
-                    // (head pose ~10 ms stale), and one drifting across it makes two frames read the same sample then skip one.
-                    // So the release is kept off a by a guard g: slightly later than the sample's arrival when that costs at most
-                    // m_phaseDelayMax of the running-start margin (fresh pose, the usual case), else slightly before it (stable,
-                    // one period older pose). Moving from one side to the other happens only when the wanted phase has moved by
-                    // more than that, so the sample choice flips rarely instead of on every wobble.
-                    static const bool noAlign = !EnvSet("OVRSHIM_ALIGN_RELEASE"); // lab switch (off by default: no effect on duplicates, 2026-10-13)
-                    auto alignedRelease = [&](double releaseAt) {
-                        if (noAlign) {
-                            return releaseAt;
-                        }
-                        const double arrival = m_ipc.state->host.headHostTimeS;
-                        const double b0 = boundaryTime(target) - period;
-                        if (arrival <= 0) {
-                            return releaseAt;
-                        }
-                        double a = std::fmod(arrival - b0, period);
-                        if (a < 0) {
-                            a += period;
-                        }
-                        const double g = 0.0005;
-                        const double rp = releaseAt - b0;
-                        if (rp < 0 || rp > period || a + g > period - 0.5 * marginMs * 0.001) {
-                            return releaseAt;
-                        }
-                        const double d = (a + g) - rp; // how much later the fresh side is than the wanted release
-                        if (d <= 0) {
-                            m_phaseFresh = true;
-                            return releaseAt;
-                        }
-                        // hysteresis: a fresh-side release is delayed up to 2 ms (of the 2 ms margin plus the lead's own wobble)
-                        // before giving the fresh pose up; a stale-side release comes back only when it costs under 0.5 ms
-                        if (m_phaseFresh ? d <= 0.002 : d <= 0.0005) {
-                            m_phaseFresh = true;
-                            return b0 + a + g;
-                        }
-                        m_phaseFresh = false;
-                        return std::min(releaseAt, b0 + a - g);
-                    };
-                    const double plannedRelease = alignedRelease(boundaryTime(target) - lead);
+                    const double plannedRelease = boundaryTime(target) - lead;
                     // Intake gate: the host reports frames a compositor boundary has passed over and still holds (intakeWaiting). That is a
                     // standing queue: the app runs a frame ahead of the stream and every frame waits a period more than it needs to. The
                     // queue cannot drain while the app keeps delivering one frame per period, so one release is skipped: the app renders
@@ -1213,18 +1277,43 @@ namespace {
                     // for the same queue.
                     const bool gateOn = m_ipc.state->host.intakeGate != 0 && m_ipc.state->host.clientConnected != 0;
                     bool wasGated = false;
-                    // fps cap (ipc appMinPeriodUs, uncapped frame generation): the release never comes sooner than the cap's period after the last one
+                    // the game fps lock (ipc appMinPeriodUs): the release never comes sooner than the lock's period after the last one
                     const double minPeriod = (double)(*(volatile uint32_t*)&m_ipc.state->host.appMinPeriodUs) * 1e-6;
                     const double capRelease = minPeriod > 0 ? m_lastReleaseS.load() + minPeriod : 0.0;
                     if (capRelease > 0) {
-                        m_capHolds += capRelease > alignedRelease(boundaryTime(target) - lead) ? 1 : 0;
+                        m_capHolds += capRelease > boundaryTime(target) - lead ? 1 : 0;
                     }
+                    double spinLeft = kReleaseSpinMaxS;   // H5: this call's spin budget
                     for (;;) {
                         now = QpcSeconds();
-                        const double releaseAt = std::max(alignedRelease(boundaryTime(target) - lead), capRelease); // ticks arriving meanwhile refine the grid
+                        const double releaseAt = std::max(boundaryTime(target) - lead, capRelease); // ticks arriving meanwhile refine the grid
                         if (releaseAt > now) {
+                            // H5: the condition variable's timeout is millisecond-granular (it rounds up, then expires on a timer tick), so a
+                            // wait for the whole remainder released the game up to 1-2 ms after releaseAt: its pose was that much older. Now
+                            // the sleep stops kReleaseSleepMarginS short and the last stretch is a spin on the clock, like the host's
+                            // sleep-then-spin waits. The spin is bounded by spinLeft over the whole call (a grid that keeps moving later cannot
+                            // spin for longer: the old wait then takes the rest), and runs with m_frameMutex released, as the sleep does: the
+                            // server thread keeps counting ticks, and the loop recomputes everything after it (`continue`), exactly as after a
+                            // sleep. Invariant: the release is never earlier than releaseAt as computed at the top of the last iteration.
+                            // (Until 2026-12-04 OVRSHIM_PRECISE_RELEASE=0 gave the millisecond-granular wait alone. Its A/B, RTX 5090, the probe at
+                            // 90 Hz, two interleaved rounds: late frames 1.19 against 1.77 %, the headset's transit median 10.2 against 18.4 ms: with
+                            // the coarse wait 55 % of the frames stood a period behind another in the host's intake, with this one 36 to 41 %.)
+                            const double remaining = releaseAt - now;
+                            if (spinLeft > 0.0 && remaining <= kReleaseSpinMaxS) {
+                                lock.unlock();
+                                const double until = std::min(releaseAt, now + spinLeft);
+                                double t = now;
+                                while (t < until) {
+                                    _mm_pause();
+                                    t = QpcSeconds();
+                                }
+                                spinLeft -= t - now;
+                                lock.lock();
+                                continue;
+                            }
+                            const double sleepS = spinLeft > 0.0 ? remaining - kReleaseSleepMarginS : remaining;
                             const auto waitFor = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                std::chrono::duration<double>(std::min(releaseAt - now, 0.1)));
+                                std::chrono::duration<double>(std::min(sleepS, 0.1)));
                             m_frameVsync.wait_until(lock, std::chrono::steady_clock::now() + waitFor);
                             continue;
                         }
@@ -1263,7 +1352,7 @@ namespace {
                         // and extrapolates by (frameIndex - m_lastWaitedFrame) periods
                         std::lock_guard dl(m_displayMutex);
                         // with frame generation the rendered frame is shown one period after its boundary (the interpolated one takes that boundary)
-                        m_nextFramePredictedDisplayTime = boundaryTime(target) - offset + m_photonsTime + (double)(step - 1) * period;
+                        m_nextFramePredictedDisplayTime = boundaryTime(target) + m_photonsTime + (double)(step - 1) * period;
                         m_lastWaitedFrame = std::max(m_lastWaitedFrame, frameIndex);
                         m_rsDisplayTimeOwned = true;
                     }
@@ -1408,7 +1497,8 @@ namespace {
 
         // Output-eye NDC -> homogeneous source-eye NDC for the projection-layer pass (ReprojectVS/PS, which divide per pixel):
         // the FoV change and the rotation qRel = qSrc^-1 * qOut from the output orientation to the one the layer was rendered
-        // with (identity today: frames leave with the pose they were rendered with; the parked re-stamp branch rotates here). Returned in the cbuffer's memory layout (column-major float4x4 for mul(v, M)).
+        // with (identity in a normal game; arm 3 rotates an eye rendered with another head orientation to the frame's, m_eyeMap). Returned in the
+        // cbuffer's memory layout (column-major float4x4 for mul(v, M)).
         static DirectX::XMFLOAT4X4 EyeHomography(const ovrFovPort& outFov, const ovrFovPort& srcFov, const OVR::Quatf& qRel) {
             // [x y 1] -> view direction in the output eye (OVR: -Z forward, +Y up, NDC y up)
             const double A[3][3] = {{(outFov.LeftTan + outFov.RightTan) / 2.0, 0, (outFov.RightTan - outFov.LeftTan) / 2.0},
@@ -1451,6 +1541,49 @@ namespace {
             return m;
         }
 
+        // Eye poses (in tracking space) that quad/cylinder/cube layers are drawn from: the pose the projection layer
+        // was rendered with (so world-locked layers line up with the world), else the head pose the app last read.
+        void LayerEyeViews(const std::vector<const ovrLayerHeader*>& layers, ovrPosef eyeView[ovrEye_Count]) const {
+            for (const ovrLayerHeader* h : layers) {
+                if (h && (h->Type == ovrLayerType_EyeFov || h->Type == ovrLayerType_EyeFovDepth)) {
+                    const auto* l = (const ovrLayerEyeFov*)h;
+                    eyeView[0] = l->RenderPose[0];
+                    eyeView[1] = l->RenderPose[1];
+                    if (m_eyeMap.on) {   // arm 3: world-locked layers line up with the eye as it is drawn
+                        for (int e = 0; e < ovrEye_Count; e++) {
+                            eyeView[e].Orientation = m_eyeMap.target[e];
+                        }
+                    }
+                    return;
+                }
+            }
+            ovrPosef head;
+            {
+                std::lock_guard lock(m_lastHeadMutex);
+                head = m_lastHeadPose;
+            }
+            for (int e = 0; e < ovrEye_Count; e++) {
+                eyeView[e] = OVR::Posef(head) * OVR::Posef(m_eyePose[e]);
+            }
+        }
+
+        // model * view * projection of a quad / cylinder layer for one eye (row vectors: clip = local * M). One function for the draw
+        // (ComposeLayers stores it transposed for the shader).
+        DirectX::XMMATRIX LayerWorldViewProj(const ovrPosef& layerPose, bool headLocked, uint32_t eye, const ovrPosef eyeView[ovrEye_Count]) const {
+            // head-locked layers are in head space: the eye sits at its offset from the head
+            const auto view = LoadInvertedOvrPose(headLocked ? m_eyePose[eye] : eyeView[eye]);
+            const auto proj = DirectX::XMMatrixTranspose(LoadOvrProjection(m_eyeFov[eye], 0.05f, 100.f));
+            return LoadOvrPose(layerPose) * view * proj;
+        }
+
+        // The projection pass's homography for one eye of a projection layer: the FoV change only; arm 3 (m_eyeMap): also the rotation from
+        // the eye's render orientation to the one it is drawn for.
+        DirectX::XMFLOAT4X4 ProjectionHomography(const ovrLayerEyeFov* eyeFov, uint32_t eye) const {
+            const OVR::Quatf src = ((const void*)eyeFov == m_eyeMap.layer) ? m_eyeMap.src[eye] : OVR::Quatf(eyeFov->RenderPose[eye].Orientation);
+            const OVR::Quatf qRel = m_eyeMap.on ? src.Inverted() * m_eyeMap.target[eye] : OVR::Quatf();
+            return EyeHomography(m_eyeFov[eye], eyeFov->Fov[eye], qRel);
+        }
+
         // Draws all supported layers into `rtv` (left eye in the left half, right eye in the right half), in submission order.
         bool ComposeLayers(const std::vector<const ovrLayerHeader*>& layers,
                            ID3D11RenderTargetView* rtv,
@@ -1465,33 +1598,14 @@ namespace {
             m_submissionContext->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
             m_submissionContext->OMSetDepthStencilState(m_noDepthTestState.Get(), 0xff);
             m_submissionContext->OMSetBlendState(m_blendState.Get(), nullptr, 0xffffffff);
+            // the viewport of one eye's half of the target
+            auto beginEye = [&](uint32_t eye) {
+                const D3D11_VIEWPORT viewport = EyeViewport(eye, width, height);
+                m_submissionContext->RSSetViewports(1, &viewport);
+            };
 
-            // Eye poses (in tracking space) that quad/cylinder/cube layers are drawn from: the pose the projection layer
-            // was rendered with (so world-locked layers line up with the world), else the head pose the app last read.
             ovrPosef eyeView[ovrEye_Count];
-            bool haveProjection = false;
-            for (const ovrLayerHeader* h : layers) {
-                if (haveProjection) {
-                    break;
-                }
-                if (h && (h->Type == ovrLayerType_EyeFov || h->Type == ovrLayerType_EyeFovDepth)) {
-                    const auto* l = (const ovrLayerEyeFov*)h;
-                    eyeView[0] = l->RenderPose[0];
-                    eyeView[1] = l->RenderPose[1];
-                    haveProjection = true;
-                    break;
-                }
-            }
-            if (!haveProjection) {
-                ovrPosef head;
-                {
-                    std::lock_guard lock(m_lastHeadMutex);
-                    head = m_lastHeadPose;
-                }
-                for (int e = 0; e < ovrEye_Count; e++) {
-                    eyeView[e] = OVR::Posef(head) * OVR::Posef(m_eyePose[e]);
-                }
-            }
+            LayerEyeViews(layers, eyeView);
 
             bool ok = true;
             {
@@ -1523,7 +1637,7 @@ namespace {
                             if ((eye == 0 && skipLeft) || (eye == 1 && skipRight)) {
                                 continue;
                             }
-                            constants.reprojectionMatrix = EyeHomography(m_eyeFov[eye], eyeFov->Fov[eye], OVR::Quatf()); // FoV change only
+                            constants.reprojectionMatrix = ProjectionHomography(eyeFov, eye);
 
                             // OVR allows specifying null texture for the right eye.
                             const auto swapchain = eye == 0 || !eyeFov->ColorTexture[eye] ? eyeFov->ColorTexture[0]
@@ -1553,9 +1667,8 @@ namespace {
                             memcpy(mappedResources.pData, &constants, sizeof(constants));
                             m_submissionContext->Unmap(m_constantsBuffer.Get(), 0);
 
-                            const D3D11_VIEWPORT viewport = EyeViewport(eye, width, height);
-                            m_submissionContext->RSSetViewports(1, &viewport);
-                            WaitForApp(swapchainObject);
+                            beginEye(eye);
+                            WaitForApp(swapchainObject); // the bridge's D3D12 fence wait
                             m_submissionContext->PSSetShaderResources(
                                 0, 1, swapchainObject->SRVs[swapchainObject->ComposeIndex()].GetAddressOf());
                             m_submissionContext->Draw(3, 0);
@@ -1575,8 +1688,7 @@ namespace {
                         LayerConstants c{};
                         c.kind = isCylinder ? LAYER_KIND_CYLINDER : LAYER_KIND_QUAD;
                         c.flipY = (flags & ovrLayerFlag_TextureOriginAtBottomLeft) ? 1 : 0;
-                        c.premultiply = 0; // VDXR already hands OVR premultiplied textures (alpha pre-processing in its swapchain shader)
-                        c.segments = 64;
+                        c.segments = kCylinderSegments;
                         SrgbFlags(mode, IsSrgb(ToDxgiTextureFormat(sc->desc.Format)), c.encodeSrgb, c.decodeSrgb);
                         c.outputGamma = OutputGamma(mode);
                         FillColor(mode == TargetMode::DirectEncode, c.brightness, c.contrast, c.saturation, c.sharpening, c.finalPass);
@@ -1603,15 +1715,10 @@ namespace {
                             if ((eye == 0 && skipLeft) || (eye == 1 && skipRight)) {
                                 continue;
                             }
-                            // head-locked layers are in head space: the eye sits at its offset from the head
-                            const auto view = LoadInvertedOvrPose(headLocked ? m_eyePose[eye] : eyeView[eye]);
-                            const auto proj = DirectX::XMMatrixTranspose(LoadOvrProjection(m_eyeFov[eye], 0.05f, 100.f));
+                            beginEye(eye);
                             DirectX::XMStoreFloat4x4(&c.worldViewProj,
-                                                     DirectX::XMMatrixTranspose(LoadOvrPose(layerPose) * view * proj));
+                                                     DirectX::XMMatrixTranspose(LayerWorldViewProj(layerPose, headLocked, eye, eyeView)));
                             UploadLayerConstants(c);
-
-                            const D3D11_VIEWPORT viewport = EyeViewport(eye, width, height);
-                            m_submissionContext->RSSetViewports(1, &viewport);
                             m_submissionContext->Draw(isCylinder ? 2 * (c.segments + 1) : 4, 0);
                         }
                     } else if (layer->Header.Type == ovrLayerType_Cube) {
@@ -1654,9 +1761,7 @@ namespace {
                             XMStoreFloat4x4(&c.invProj, XMMatrixTranspose(XMMatrixInverse(nullptr, proj)));
                             XMStoreFloat4x4(&c.viewToCube, XMMatrixTranspose(toCube));
                             UploadLayerConstants(c);
-
-                            const D3D11_VIEWPORT viewport = EyeViewport(eye, width, height);
-                            m_submissionContext->RSSetViewports(1, &viewport);
+                            beginEye(eye);
                             m_submissionContext->Draw(3, 0);
                         }
                     }
@@ -1671,7 +1776,7 @@ namespace {
             return ok;
         }
 
-        // Linear FP16 frame -> sRGB-encoded UNORM slot (both eyes at once).
+        // Linear FP16 frame -> sRGB-encoded UNORM slot: both eyes at once.
         void EncodeLinearToSlot(ID3D11RenderTargetView* rtv, uint32_t width, uint32_t height) {
             LayerConstants c{};
             c.kind = LAYER_KIND_FULLSCREEN;
@@ -1706,7 +1811,9 @@ namespace {
         bool SubmitFrame(const std::vector<const ovrLayerHeader*>& layers) override {
             TraceLocalActivity(local);
             TraceLoggingWriteStart(local, "HostDriver_SubmitFrame");
-            const double tSubmitStart = QpcSeconds();
+#ifdef AIRFRAMEXR_TELEMETRY
+            const double tSubmitStart = QpcSeconds();   // the frame trace's t_submit
+#endif
             m_submittedSinceWait = true;
             if (m_ipc.state) {
                 UpdateOutputGamma(); // the user's gamma can change live
@@ -1716,16 +1823,30 @@ namespace {
             }
             LogLayersIfChanged(layers);
 
-            // Game frame pacing fix (ipc dropDuplicateFrames, docs/EXPERIMENTAL_SWITCHES.md): a frame with exactly the render poses of the one
-            // before carries no new picture (a VR mod resubmits its last frame for the next display slot: probe of 2026-10-27, every frame
-            // twice). Off: nothing here runs unless debug logging is on, and then it only counts. On: once a duplicate PATTERN is confirmed
-            // (over windows of 40 submits, two in a row to start, one to stop: 1 or 2 duplicates per real frame, i.e. 40-70 % of the submits)
-            // the duplicates are neither composed nor published (their release tokens are taken so the queue stays in step). A client whose
-            // poses never change (every submit "the same") is not that pattern and is left alone; a duplicate is also published when no frame
-            // was for 250 ms.
+            // Maximum OpenXR compatibility mode (ipc dropDuplicateFrames, docs/EXPERIMENTAL_SWITCHES.md; off by default: OpenXR's letter, every
+            // wait paced). A submit that released no new image (the runtime's per-frame facts, arm >= 2) repeats the previous picture: an app that
+            // resubmits its last picture for the next display slot (a VR mod that submits from the game's Present). On: once that PATTERN is
+            // confirmed (windows of 40 submits, two in a row to start, one to stop: 1 or 2 repeats per real picture, i.e. 40-70 % of the submits),
+            // the waits that follow a real picture return at once (free waits, WaitForVsync), so the app is paced once per picture. OpenXR says
+            // the runtime "should block" every xrWaitFrame, hence a switch. Nothing is dropped (since 2026-11-24): every submit is composed and
+            // published, a repeat leaving with its own picture's timestamp (arm 2). Off: nothing here acts; with debug logging it only counts.
+            // Frame-identity lab arm (ipc labIdentity, docs/PLAN_UNIVERSAL_OPENXR.md Phase B): the runtime's facts since the previous submit
+            // (taken in every arm so none pile up; arm 0 decides nothing with them).
+            const uint32_t idArmRaw = m_ipc.state ? *(volatile uint32_t*)&m_ipc.state->host.labIdentity : 0u;
+            const uint32_t idArm = idArmRaw > 3u ? 3u : idArmRaw;
+            const vdxrinfo::Facts facts = vdxrinfo::TakeFacts();
+            if (!m_vrGuardSubmitChecked) {
+                m_vrGuardSubmitChecked = true;
+                VrGuardCheck("first frame");
+            }
+            const bool haveFacts = facts.count > 0;
+            const bool nothingReleased = haveFacts && facts.released == 0.0;
+            m_idSubmits++;
+            m_idNoFacts += haveFacts ? 0 : 1;
+            m_idMultiFacts += facts.count > 1 ? 1 : 0;
             if (m_ipc.state) {
                 const bool dropOn = *(volatile uint32_t*)&m_ipc.state->host.dropDuplicateFrames != 0;
-                if (dropOn || shimlog::DebugActive()) {
+                if (dropOn || shimlog::DebugActive() || idArm > 0) {
                     const ovrLayerEyeFov* proj = nullptr;
                     for (const ovrLayerHeader* h : layers) {
                         if (h && (h->Type == ovrLayerType_EyeFov || h->Type == ovrLayerType_EyeFovDepth)) {
@@ -1737,7 +1858,17 @@ namespace {
                         m_dupPoseValid = false;
                         m_freeBudget.store(0, std::memory_order_relaxed);
                     } else {
-                        const bool same = m_dupPoseValid && memcmp(proj->RenderPose, m_dupLastPose, sizeof(m_dupLastPose)) == 0;
+                        const bool samePose = m_dupPoseValid && memcmp(proj->RenderPose, m_dupLastPose, sizeof(m_dupLastPose)) == 0;
+                        if (samePose && haveFacts && !nothingReleased) {
+                            m_idSamePoseReleased++;   // a new picture under the previous poses (OFXR, a quad redrawn): arm 0 calls it a duplicate
+                        }
+                        if (m_dupPoseValid && !samePose && nothingReleased) {
+                            m_idStalePose++;          // the last picture under new poses
+                        }
+                        // the repeat decision: arm 0 = poses only (1.5, for the lab's A/B); arm 1 = same poses and nothing released; arms 2-3 = nothing
+                        // released, whatever the poses. Without the runtime's facts (stock VDXR, a libOVR game) arms 1-3 call no submit a repeat: no
+                        // evidence, no compatibility behaviour (Decision B).
+                        const bool same = idArm == 0 ? samePose : !haveFacts ? false : idArm == 1 ? (samePose && nothingReleased) : nothingReleased;
                         memcpy(m_dupLastPose, proj->RenderPose, sizeof(m_dupLastPose));
                         m_dupPoseValid = true;
                         if (same) {
@@ -1758,17 +1889,17 @@ namespace {
                                 m_dupPatternWindows = 0;
                             } else if (++m_dupPatternWindows >= 2) {
                                 m_dupPerReal.store(n, std::memory_order_relaxed);
+                                // the VR guard's category 9 (bit 1 of shim.vrGuard): the pattern the compatibility mode exists for, seen while
+                                // that mode is off. Once per game; the streamer proposes the mode after the run (no mode without facts).
+                                if (!dropOn && !(m_vrGuard & 2u)) {
+                                    m_vrGuard |= 2u;
+                                    m_ipc.state->shim.vrGuard = m_vrGuard;
+                                    shimlog::General("WARN", "VR guard: this game submits each picture %d more time%s (a repeat pattern) and the compatibility mode is off: "
+                                                     "every submit is paced.", n, n == 1 ? "" : "s");
+                                }
                             }
                             m_dupWinTotal = m_dupWinSeen = 0;
                         }
-                        const double nowS = QpcSeconds();
-                        if (same && dropOn && m_dupPerReal.load(std::memory_order_relaxed) > 0 && nowS - m_dupLastPassS < 0.25) {
-                            m_dupDropped++;
-                            (void)TakeFrameRelease();
-                            TraceLoggingWriteStop(local, "HostDriver_SubmitFrame");
-                            return true;
-                        }
-                        m_dupLastPassS = nowS;
                     }
                 }
             }
@@ -1777,7 +1908,20 @@ namespace {
             // frame's the headset skips the frame (5-10 % of the Vision Pro's frames in heavy games, 2026-10-13). Re-stamping with
             // the next sample fixes that on the Quest but trembles on the Vision Pro: parked in branch exp/restamp-2026-10-13 until
             // the visionOS client handles it.
-            const uint64_t clientTs = FrameClientTimestamp(layers);
+            // Arm 2: a submit that released nothing shows the previous frame's picture, so it leaves with that frame's timestamp (a true
+            // repeat, which the headset shows as one: 1.3.10 strobe test), whatever poses the app put on it; the pose matching is skipped so
+            // its state (the previous frame's timestamp, never going back) stays the real frames'.
+            const bool restamp = idArm >= 2 && nothingReleased && m_idHaveLastTs;
+            // Arm 3: each eye mapped by its own render pose (OpenXR gives every projection view its own pose; alternate-eye rendering mods
+            // submit one eye a frame older than the other). Off (identity, as arm 2) when the eyes share an orientation: every normal game.
+            OVR::Quatf eyeSrc[ovrEye_Count];
+            const bool haveEyes = DeclaredEyeOrientations(layers, eyeSrc);
+            m_eyeMap = (idArm >= 3 && haveEyes) ? ComputeEyeMap(layers, eyeSrc) : EyeMap{};
+            const uint64_t clientTs = restamp ? m_idLastTs
+                                              : FrameClientTimestamp(layers, m_eyeMap.on ? m_eyeMap.ref : 0, m_eyeMap.on ? &m_eyeMap.src[m_eyeMap.ref] : nullptr);
+            m_idRestamped += restamp ? 1 : 0;
+            m_idLastTs = clientTs;
+            m_idHaveLastTs = true;
 
             bool ok = true;
             if (m_mirrorRTV) {
@@ -1786,18 +1930,22 @@ namespace {
 
             if (m_ipc.state && m_sbsWidth) {
                 const double composeStart = QpcSeconds();
-                const uint32_t slot = PickSlot();
+                const uint32_t slot = PickSlot();   // kNoSlot: every slot is still held or in flight, this frame is not sent
                 int composed = 0;
                 for (const ovrLayerHeader* h : layers) {
                     composed += IsComposedLayerType(h) ? 1 : 0;
                 }
-                if (composed > 1 && m_linearRTV) {
+                if (slot == kNoSlot) {
+                    m_framesNoSlot++;
+                } else if (composed > 1 && m_linearRTV) {
                     // Several layers (e.g. quads over the world): blend in linear light like a real compositor, then
                     // sRGB-encode once into the shared slot.
                     ok &= ComposeLayers(layers, m_linearRTV.Get(), m_sbsWidth, m_sbsHeight, TargetMode::Linear);
                     EncodeLinearToSlot(m_sbsRTV[slot].Get(), m_sbsWidth, m_sbsHeight);
+                    m_composeTwoPass++;
                 } else {
                     ok &= ComposeLayers(layers, m_sbsRTV[slot].Get(), m_sbsWidth, m_sbsHeight, TargetMode::DirectEncode);
+                    m_composeOnePass++;
                 }
 
                 // the display time the app rendered this frame for (its content time: what its animation and camera were computed for), shim clock
@@ -1841,8 +1989,6 @@ namespace {
                     if (best) {
                         trace.tRead = best->tRead;
                         trace.tArrive = best->tArrive;
-                        trace.predicted = best->predicted;
-                        trace.repeated = best->repeated;
                         memcpy(trace.sq, best->sq, sizeof(trace.sq));
                         memcpy(trace.sp, best->sp, sizeof(trace.sp));
                     }
@@ -1858,21 +2004,34 @@ namespace {
                     m_statTicks0 = m_lastSignaledVsync;
                     ShimLog("frames %llu: %.1f fps, vsync %.1f Hz (host %u events, %u local timeouts), last compose+GPU %.2f ms, "
                             "layers %d, ts matched %u (by display time %llu) / fallback %u; vsync ticks %lld, "
-                            "WaitToBeginFrame calls %llu (waited %llu, repeated index %llu, timeouts %llu)",
+                            "WaitToBeginFrame calls %llu (waited %llu, repeated index %llu, timeouts %llu)"
+                            // appended (H4); the text before it is unchanged (harness/ofxr_report.py reads "frames N: F fps")
+                            "; composed in one pass %llu, two passes %llu; pose reads answered with the last good pose: head %llu, hands %llu",
                             (unsigned long long)m_framesSubmitted, fps, rate, (unsigned)m_vsyncFromHost, (unsigned)m_vsyncTimeouts,
                             st.lastComposeMs, composed, st.tsMatched, (unsigned long long)m_tsByDisplayTime, st.tsFallback,
                             m_lastSignaledVsync, (unsigned long long)m_waitCalls, (unsigned long long)m_waitWaited,
-                            (unsigned long long)m_waitRepeatedIndex, (unsigned long long)m_waitTimeouts);
-                    ShimLog("pacing: running start %s (margin %.1f ms, boundary offset %.1f ms), app time envelope %.2f ms, releases %llu "
+                            (unsigned long long)m_waitRepeatedIndex, (unsigned long long)m_waitTimeouts,
+                            (unsigned long long)m_composeOnePass, (unsigned long long)m_composeTwoPass,
+                            (unsigned long long)m_poseKeptHead.load(std::memory_order_relaxed), (unsigned long long)m_poseKeptHand.load(std::memory_order_relaxed));
+                    ShimLog("pacing: running start %s (margin %.1f ms), app time envelope %.2f ms, releases %llu "
                             "(late %llu), intake gate %s (skips %llu, standing seen while quiet %llu), GPU throttle timeouts %llu, slot waits %llu, host busy mask 0x%x, "
-                            "period mul %u, fps cap %.1f (holds %llu), duplicate frames seen %llu dropped %llu (pacing fix %s, %d duplicates per real frame, free waits %llu)",
+                            "period mul %u, fps cap %.1f (holds %llu), duplicate frames seen %llu dropped %llu (pacing fix %s, %d duplicates per real frame, free waits %llu)"
+                            "; GPU completions over 50 ms %llu, frames not sent: GPU unfinished %llu, no free slot %llu",
                             m_ipc.state->host.runningStartMs > 0.f ? "on" : "off", m_ipc.state->host.runningStartMs,
-                            m_ipc.state->host.boundaryOffsetMs, m_appTimeS.load() * 1000.0, (unsigned long long)m_releases.load(),
+                            m_appTimeS.load() * 1000.0, (unsigned long long)m_releases.load(),
                             (unsigned long long)m_releasesLate.load(), m_ipc.state->host.intakeGate ? "on" : "off",
                             (unsigned long long)m_gateHolds, (unsigned long long)m_gateSuppressed, (unsigned long long)m_gpuThrottleTimeouts,
                             (unsigned long long)m_slotBusyWaits.load(), (unsigned)m_ipc.state->host.slotBusyMask, (unsigned)m_ipc.state->host.appPeriodMul,
                             m_ipc.state->host.appMinPeriodUs ? 1e6 / (double)m_ipc.state->host.appMinPeriodUs : 0.0, (unsigned long long)m_capHolds,
-                            (unsigned long long)m_dupSeen, (unsigned long long)m_dupDropped, m_ipc.state->host.dropDuplicateFrames ? "on" : "off", m_dupPerReal.load(), (unsigned long long)m_freeWaits);
+                            (unsigned long long)m_dupSeen, (unsigned long long)m_dupDropped, m_ipc.state->host.dropDuplicateFrames ? "on" : "off", m_dupPerReal.load(), (unsigned long long)m_freeWaits,
+                            (unsigned long long)m_gpuWaitsOver50ms.load(), (unsigned long long)m_framesGpuUnfinished.load(), (unsigned long long)m_framesNoSlot);
+                    ShimLog("identity: arm %u, submits %llu, same poses with an image released %llu, new poses with nothing released %llu, "
+                            "re-stamped %llu, without runtime facts %llu, with several %llu; eyes mapped by their own poses %llu (right eye newer %llu, "
+                            "angle mean %.3f max %.3f deg)",
+                            idArm, (unsigned long long)m_idSubmits, (unsigned long long)m_idSamePoseReleased, (unsigned long long)m_idStalePose,
+                            (unsigned long long)m_idRestamped, (unsigned long long)m_idNoFacts, (unsigned long long)m_idMultiFacts,
+                            (unsigned long long)m_eyeMapSubmits, (unsigned long long)m_eyeMapRightRef,
+                            m_eyeMapSubmits ? m_eyeMapAngleSum / (double)m_eyeMapSubmits * 57.29578 : 0.0, m_eyeMapAngleMax * 57.29578);
                     auto pct = [](std::vector<float>& v, double q) {
                         if (v.empty()) {
                             return 0.0f;
@@ -1884,11 +2043,10 @@ namespace {
                     const size_t n = m_diagAngleMdeg.size();
                     ShimLog("pose match (%zu frames): residual mdeg p50 %.3f p95 %.3f max %.3f; picked newest/2nd/3rd/older %u/%u/%u/%u, "
                             "age behind newest ms p50 %.1f p95 %.1f max %.1f; ties 1/2/3+ %u/%u/%u; no pose for display time %u; "
-                            "same timestamp as the previous frame %u; in-order consume: waited-repeat %llu catch-up skips %llu predicted %llu",
+                            "same timestamp as the previous frame %u",
                             n, pct(m_diagAngleMdeg, 0.5), pct(m_diagAngleMdeg, 0.95), pct(m_diagAngleMdeg, 1.0), m_diagPickIdx[0],
                             m_diagPickIdx[1], m_diagPickIdx[2], m_diagPickIdx[3], pct(m_diagAgeMs, 0.5), pct(m_diagAgeMs, 0.95),
-                            pct(m_diagAgeMs, 1.0), m_diagTies[0], m_diagTies[1], m_diagTies[2], m_diagNoDisplayTime, m_diagSameTs,
-                            (unsigned long long)m_consumeRepeats, (unsigned long long)m_consumeSkips, (unsigned long long)m_consumePredicted);
+                            pct(m_diagAgeMs, 1.0), m_diagTies[0], m_diagTies[1], m_diagTies[2], m_diagNoDisplayTime, m_diagSameTs);
                     m_diagAngleMdeg.clear();
                     m_diagAgeMs.clear();
                     memset(m_diagPickIdx, 0, sizeof(m_diagPickIdx));
@@ -1915,41 +2073,57 @@ namespace {
                         ShimLog("app frames (VDXR): no per-frame facts from the runtime (a libOVR game, or a VDXR build without ovrshim_Trace)");
                     }
                 }
-                if (m_publishThread.joinable()) {
+                if (slot == kNoSlot) {
+                    TakeFrameRelease();   // the release this frame would have carried: the next frame takes its own
+                } else if (m_publishThread.joinable()) {
                     // The host may only read the slot once the GPU is done with it, and that includes the app's own rendering of
                     // this frame (same device, in order). Waiting here would block the app's render thread for the whole GPU frame
                     // (CPU and GPU work serialised: a 6 ms CPU + 8 ms GPU frame drops from 90 to 45 fps). Like a real compositor,
                     // return now: DXGI signals an event when the GPU is done and the publisher thread hands the frame to the host.
                     std::unique_lock lock(m_publishMutex);
-                    // at most 2 frames in flight (the ring has 4 slots; the host may be encoding a third)
+                    // at most 2 frames in flight (the ring has kSlots = 6: the host holds up to 2 more, see ipc.h)
                     m_publishCv.wait_for(lock, std::chrono::milliseconds(50), [&] { return m_publishQueue.size() < 2; });
                     ResetEvent(m_gpuDone[slot]);
+                    bool queue = true;
                     if (FAILED(m_dxgiDevice2->EnqueueSetEvent(m_gpuDone[slot]))) {
-                        // still hand it to the publisher (the only thread that publishes while it runs), already complete
-                        WaitGpuIdleSpin();
-                        SetEvent(m_gpuDone[slot]);
+                        // still hand it to the publisher (the only thread that publishes while it runs), already complete; a GPU not done
+                        // within the wait's bound (1 s, a hung GPU): not sent (the host would read a slot the GPU is still writing)
+                        queue = WaitGpuIdleSpin();
+                        if (queue) {
+                            SetEvent(m_gpuDone[slot]);
+                        } else {
+                            m_framesGpuUnfinished++;
+                        }
                     }
                     const double releaseS = TakeFrameRelease();
-                    PendingFrame pf{slot, clientTs, composeStart, releaseS, trace};
-                    FrameRenderOrientation(layers, pf.renderQ, pf.hasProjection);
-                    pf.displayS = displayS;
-                    m_publishQueue.push_back(pf);
+                    if (queue) {
+                        PendingFrame pf{slot, clientTs, composeStart, releaseS, trace};
+                        FrameRenderOrientation(layers, pf.renderQ, pf.hasProjection);
+                        MappedOrientation(pf.renderQ);
+                        pf.displayS = displayS;
+                        m_publishQueue.push_back(pf);
+                    }
                     lock.unlock();
                     m_publishCv.notify_all();
                 } else {
-                    // OVRSHIM_SYNC_SUBMIT=1: wait for the GPU on the app thread (previous behaviour, kill switch)
-                    WaitGpuIdleSpin();
-                    float renderQ[2][4];
-                    bool hasProjection = false;
-                    FrameRenderOrientation(layers, renderQ, hasProjection);
-                    PublishFrame(slot, clientTs, composeStart, TakeFrameRelease(), trace, renderQ, hasProjection, displayS);
+                    // OVRSHIM_SYNC_SUBMIT=1: wait for the GPU on the app thread (previous behaviour, kill switch); a GPU not done within the
+                    // wait's bound (1 s, a hung GPU): not sent (the slot is not the host's, the next frame may take it: same device, in order)
+                    const bool done = WaitGpuIdleSpin();
+                    const double releaseS = TakeFrameRelease();
+                    if (done) {
+                        float renderQ[2][4];
+                        bool hasProjection = false;
+                        FrameRenderOrientation(layers, renderQ, hasProjection);
+                        MappedOrientation(renderQ);
+                        PublishFrame(slot, clientTs, composeStart, releaseS, trace, renderQ, hasProjection, displayS);
+                    } else {
+                        m_framesGpuUnfinished++;
+                    }
                 }
             }
 
             if (!m_ipc.state) {
-                ProcessActionKeys();
-
-                // "Maintain" the pose time.
+                // no host: "maintain" the pose time (the game runs, nothing reaches a headset)
                 LARGE_INTEGER now{};
                 QueryPerformanceCounter(&now);
 
@@ -1965,18 +2139,31 @@ namespace {
             return ok;
         }
 
-        // The shim's own spin wait (OVRSHIM_SYNC_SUBMIT=1, or if EnqueueSetEvent fails): until the GPU is done, at most 50 ms.
-        void WaitGpuIdleSpin() {
+        // The shim's own wait (OVRSHIM_SYNC_SUBMIT=1, or if EnqueueSetEvent fails): until the GPU is done, spinning for the first 50 ms, then in 1 ms
+        // sleeps up to kGpuWaitMaxS. Until 2.0.1 it gave up at 50 ms and the frame was published unfinished (a game slower than 20 fps on the GPU:
+        // every frame). False: not done within the bound (a hung GPU): the frame must not be published, the host would read a slot still written.
+        static constexpr double kGpuWaitMaxS = 1.0;
+        bool WaitGpuIdleSpin() {
             m_submissionContext->End(m_doneQuery.Get());
             m_submissionContext->Flush();
             const double t0 = QpcSeconds();
             BOOL done = FALSE;
+            bool late = false;
             while (m_submissionContext->GetData(m_doneQuery.Get(), &done, sizeof(done), 0) != S_OK || !done) {
-                if (QpcSeconds() - t0 > 0.05) {
-                    break;
+                const double t = QpcSeconds() - t0;
+                if (t > kGpuWaitMaxS) {
+                    m_gpuWaitsOver50ms++;
+                    return false;
                 }
-                _mm_pause();
+                if (t > 0.05) {
+                    late = true;
+                    Sleep(1);
+                } else {
+                    _mm_pause();
+                }
             }
+            m_gpuWaitsOver50ms += late ? 1 : 0;
+            return true;
         }
 
         // The orientation each eye's projection layer was rendered with (identity when the frame has no projection layer): the host's
@@ -1997,6 +2184,16 @@ namespace {
                     hasProjection = true;
                     return;
                 }
+            }
+        }
+
+        // Arm 3: the composed eyes stand for the mapped orientations, not the ones the app rendered with.
+        void MappedOrientation(float q[2][4]) const {
+            if (!m_eyeMap.on) {
+                return;
+            }
+            for (int e = 0; e < 2; e++) {
+                q[e][0] = m_eyeMap.target[e].x; q[e][1] = m_eyeMap.target[e].y; q[e][2] = m_eyeMap.target[e].z; q[e][3] = m_eyeMap.target[e].w;
             }
         }
 
@@ -2036,11 +2233,11 @@ namespace {
             s.frameSeq++; // even: stable
             SetEvent(m_ipc.frame);
 #ifdef AIRFRAMEXR_TELEMETRY
-            {
+            if (shimlog::FrameCsvWanted()) {   // H2: no row is formatted (and no lock taken) when no file can take it
                 char line[640];
-                snprintf(line, sizeof(line), "%llu,%u,%llu,%.6f,%.6f,%.6f,%.6f,%d,%d,%.6f,%.6f,%.6f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
-                         (unsigned long long)m_framesPublished, slot, (unsigned long long)clientTs, tr.displayTime, releaseS, tr.tRead, tr.tArrive, tr.predicted,
-                         tr.repeated, tr.tSubmit, composeStart, s.frameSubmitTimeS, tr.q[0], tr.q[1], tr.q[2], tr.q[3], tr.sq[0], tr.sq[1], tr.sq[2], tr.sq[3],
+                snprintf(line, sizeof(line), "%llu,%u,%llu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
+                         (unsigned long long)m_framesPublished, slot, (unsigned long long)clientTs, tr.displayTime, releaseS, tr.tRead, tr.tArrive,
+                         tr.tSubmit, composeStart, s.frameSubmitTimeS, tr.q[0], tr.q[1], tr.q[2], tr.q[3], tr.sq[0], tr.sq[1], tr.sq[2], tr.sq[3],
                          tr.sp[0], tr.sp[1], tr.sp[2], tr.lp[0], tr.lp[1], tr.lp[2]);
                 shimlog::FrameCsv(line);
             }
@@ -2049,7 +2246,10 @@ namespace {
 
         // Ring slot for the next frame: never one the host holds (slotBusyMask: its newest frame, or the one its encoder reads),
         // nor one still in flight on the GPU (publish queue), nor the last one published (the host's intake may take it at any
-        // moment). Round-robin otherwise. With every slot excluded (not expected with 6 slots), wait for one, 50 ms at most.
+        // moment). Round-robin otherwise. With every slot excluded (6 slots: only when the GPU is far behind, the publisher waiting for a frame
+        // that takes over 50 ms to complete), wait for one, 50 ms at most, then kNoSlot: the frame is not sent. Until 2.0.1 the next slot in turn
+        // was returned anyway, one the host could be encoding from or the GPU still writing (code review 2026-12-09).
+        static constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
         uint32_t PickSlot() {
             std::unique_lock lock(m_publishMutex);
             for (int attempt = 0; attempt < 26; attempt++) {
@@ -2075,9 +2275,7 @@ namespace {
                 }
                 m_publishCv.wait_for(lock, std::chrono::milliseconds(2));
             }
-            const uint32_t s = m_nextSlot;
-            m_nextSlot = (s + 1) % airframexr_ipc::kSlots;
-            return s;
+            return kNoSlot;
         }
 
         void StartPublisher() {
@@ -2104,9 +2302,34 @@ namespace {
                             }
                             f = m_publishQueue.front();
                         }
-                        // same 50 ms cap as the spin wait: a hung GPU must not stall the stream forever
-                        WaitForSingleObject(m_gpuDone[f.slot], 50);
-                        PublishFrame(f.slot, f.clientTs, f.composeStart, f.releaseS, f.tr, f.renderQ, f.hasProjection, f.displayS);
+                        // published only once the GPU has signalled it: until 2.0.1 a frame went out after 50 ms whether or not it was
+                        // done (a game slower than 20 fps on the GPU had every frame read while the GPU still wrote it). A frame still not
+                        // done is waited for in 50 ms steps and dropped only when the publisher stops (session end) or the wait fails.
+                        // Meanwhile PickSlot keeps its slot out of use, and the app thread's own waits stay bounded (GPU throttle 50 ms,
+                        // PickSlot 52 ms then kNoSlot): a GPU far behind costs frames, never a deadlock. (No device call here: the
+                        // submission device may be the game's own, possibly created single-threaded.)
+                        bool done = false, late = false;
+                        for (;;) {
+                            const DWORD w = WaitForSingleObject(m_gpuDone[f.slot], 50);
+                            if (w == WAIT_OBJECT_0) {
+                                done = true;
+                                break;
+                            }
+                            late = true;
+                            if (w != WAIT_TIMEOUT) {
+                                break;
+                            }
+                            std::unique_lock lock(m_publishMutex);
+                            if (m_stopPublisher) {
+                                break;
+                            }
+                        }
+                        m_gpuWaitsOver50ms += late ? 1 : 0;
+                        if (done) {
+                            PublishFrame(f.slot, f.clientTs, f.composeStart, f.releaseS, f.tr, f.renderQ, f.hasProjection, f.displayS);
+                        } else {
+                            m_framesGpuUnfinished++;
+                        }
                         {
                             std::unique_lock lock(m_publishMutex);
                             m_publishQueue.pop_front();
@@ -2140,11 +2363,131 @@ namespace {
             }
         }
 
+        // Arm 3 (ipc labIdentity 3, docs/PLAN_UNIVERSAL_OPENXR.md): each eye of the projection layers is drawn rotated from the pose it was
+        // rendered with to the frame's pose, the head pose of the reference eye (the newer one, by the tracking samples the two poses match).
+        // The stream carries one pose per frame (ALVR v20) and the headset reprojects the whole frame by it; rotations compose, so a picture
+        // that one eye kept from the frame before (alternate-eye rendering) lands where its own pose looked. Rotation only: the eyes' position
+        // difference beyond the eye offset is not corrected (no depth). Off when the two eyes' head orientations agree within kEyeMapMinAngle.
+        struct EyeMap {
+            bool on{false};
+            int ref{0};
+            OVR::Quatf target[ovrEye_Count];   // the orientation each eye is drawn for: the reference head orientation * that eye's eye-to-head rotation
+            OVR::Quatf src[ovrEye_Count];      // the orientation each eye of `layer` was rendered with, as declared
+            const void* layer{nullptr};        // the first projection layer, the one `src` describes
+            double angle{0.0};                 // between the two eyes' head orientations, rad
+        };
+        static constexpr double kEyeMapMinAngle = 1e-4;   // rad (~0.006 degree, ~0.2 px at the Vision Pro's density): below it the eyes agree
+        EyeMap m_eyeMap;
+        uint64_t m_eyeMapSubmits{0}, m_eyeMapRightRef{0};
+        double m_eyeMapAngleSum{0.0}, m_eyeMapAngleMax{0.0};
+
+        static double QuatAngle(const OVR::Quatf& a, const OVR::Quatf& b) {   // the rotation angle between two orientations, rad
+            const OVR::Quatf d = a.Inverted() * b;
+            const double v = std::sqrt((double)d.x * d.x + (double)d.y * d.y + (double)d.z * d.z);
+            return 2.0 * std::atan2(v, std::abs((double)d.w));
+        }
+
+        // The newest tracking sample (not behind the previous frame's) whose orientation matches `head` within 0.5 degree, as
+        // FrameClientTimestamp picks it but without its side effects; 0 when none does.
+        uint64_t MatchSampleTs(const OVR::Quatf& head) {
+            std::lock_guard lock(m_lastHeadMutex);
+            uint64_t bestTs = 0;
+            double best = 0.0087;
+            for (size_t k = 0; k < m_poseRingCount; k++) {
+                const PoseSample& p = m_poseRing[(m_poseRingHead + kPoseRing - 1 - k) % kPoseRing];   // newest first
+                if (p.clientTsNs < m_lastFrameTsNs) {
+                    continue;
+                }
+                const double a = QuatAngle(p.orientation, head);
+                if (a < best - 2e-6) {
+                    best = a;
+                    bestTs = p.clientTsNs;
+                }
+            }
+            return bestTs;
+        }
+
+        // The orientation each eye of the first projection layer was rendered with, as the app declares it. False without a projection layer.
+        static bool DeclaredEyeOrientations(const std::vector<const ovrLayerHeader*>& layers, OVR::Quatf out[ovrEye_Count]) {
+            for (const ovrLayerHeader* h : layers) {
+                if (h && (h->Type == ovrLayerType_EyeFov || h->Type == ovrLayerType_EyeFovDepth)) {
+                    const ovrLayerEyeFov* l = (const ovrLayerEyeFov*)h;
+                    for (int e = 0; e < ovrEye_Count; e++) {
+                        out[e] = OVR::Quatf(l->RenderPose[e].Orientation);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // VR guard (once per game, at its session creation and at its first submit): settings outside AirFrameXR known to break VR in the game's
+        // process, reported in the run log and to the streamer (ipc shim.vrGuard -> the game_ended event -> a red line in its window).
+        // Bit 0: NVIDIA Smooth Motion (the driver's frame generation, NvPresent64.dll in the game's present path): it presents an extra flat frame
+        // per game frame and, after a warm-up, presents from its own thread, so a VR mod that submits from the game's Present repeats every
+        // picture and later loses step with the game's rendering (2026-11-24). Not loaded when Smooth Motion is off for the game.
+        void VrGuardCheck(const char* when) {
+            if (!m_ipc.state) {
+                return;
+            }
+            uint32_t flags = 0;
+            if (GetModuleHandleW(L"NvPresent64.dll")) {
+                flags |= 1u;
+            }
+            const uint32_t fresh = flags & ~m_vrGuard;
+            m_vrGuard |= flags;
+            m_ipc.state->shim.vrGuard = m_vrGuard;
+            if (fresh & 1u) {
+                shimlog::General("WARN", "VR guard (%s): NVIDIA Smooth Motion is active for this game (NvPresent64.dll is loaded). It presents extra flat frames and "
+                                 "later moves the game's Present onto its own thread, which breaks VR mods that submit from Present. Turn it off: NVIDIA App > "
+                                 "Graphics > this game > Smooth Motion.", when);
+            }
+        }
+        uint32_t m_vrGuard{0};
+        bool m_vrGuardSubmitChecked{false};
+
+        EyeMap ComputeEyeMap(const std::vector<const ovrLayerHeader*>& layers, const OVR::Quatf src[ovrEye_Count]) {
+            EyeMap m;
+            const ovrLayerEyeFov* l = nullptr;
+            for (const ovrLayerHeader* h : layers) {
+                if (h && (h->Type == ovrLayerType_EyeFov || h->Type == ovrLayerType_EyeFovDepth)) {
+                    l = (const ovrLayerEyeFov*)h;
+                    break;
+                }
+            }
+            // a layer drawn for one eye only gives no pose for the other
+            if (!l || (l->Header.Flags & (kLayerFlagDisableLeft | kLayerFlagDisableRight)) != 0) {
+                return m;
+            }
+            OVR::Quatf head[ovrEye_Count];
+            for (int e = 0; e < ovrEye_Count; e++) {
+                m.src[e] = src[e];
+                head[e] = src[e] * OVR::Quatf(m_eyePose[e].Orientation).Inverted();
+                head[e].Normalize();
+            }
+            m.layer = l;
+            m.angle = QuatAngle(head[0], head[1]);
+            if (!(m.angle > kEyeMapMinAngle)) {
+                return m;
+            }
+            const uint64_t ts0 = MatchSampleTs(head[0]), ts1 = MatchSampleTs(head[1]);
+            m.ref = ts1 > ts0 ? 1 : 0;   // the newer eye names the frame; neither matched: the left, as today
+            for (int e = 0; e < ovrEye_Count; e++) {
+                m.target[e] = head[m.ref] * OVR::Quatf(m_eyePose[e].Orientation);
+            }
+            m.on = true;
+            m_eyeMapSubmits++;
+            m_eyeMapRightRef += m.ref;
+            m_eyeMapAngleSum += m.angle;
+            m_eyeMapAngleMax = std::max(m_eyeMapAngleMax, m.angle);
+            return m;
+        }
+
         // Client tracking timestamp to send this frame with: the one of the head pose the projection layer was rendered with.
         // Like ALVR's own SteamVR driver (PoseHistory::GetBestPoseMatch), match the layer's RenderPose against the poses the
         // app read; "the last pose read" is wrong for engines that read the next frame's pose before submitting this one
         // (render-thread pipelining), and the headset then reprojects the frame against the wrong pose.
-        uint64_t FrameClientTimestamp(const std::vector<const ovrLayerHeader*>& layers) {
+        uint64_t FrameClientTimestamp(const std::vector<const ovrLayerHeader*>& layers, int refEye = 0, const OVR::Quatf* refSrc = nullptr) {
             const ovrLayerEyeFov* eye = nullptr;
             for (const ovrLayerHeader* h : layers) {
                 if (h && (h->Type == ovrLayerType_EyeFov || h->Type == ovrLayerType_EyeFovDepth)) {
@@ -2156,8 +2499,10 @@ namespace {
             bool matched = false;
             if (eye) {
                 // eye orientation = head orientation * eye-to-head rotation (identity for ALVR's orthogonal views)
-                const OVR::Quatf target =
-                    OVR::Quatf(eye->RenderPose[0].Orientation) * OVR::Quatf(m_eyePose[ovrEye_Left].Orientation).Inverted();
+                // refEye: the eye whose pose names the frame (arm 3: the newer of two eyes rendered with different poses; else the left)
+                // refSrc: the orientation the reference eye's picture was rendered with (the eye map's source), when given
+                const OVR::Quatf target = (refSrc ? *refSrc : OVR::Quatf(eye->RenderPose[refEye].Orientation)) *
+                                          OVR::Quatf(m_eyePose[refEye].Orientation).Inverted();
                 std::lock_guard lock(m_lastHeadMutex);
                 auto sample = [&](size_t k) -> const PoseSample& { // k = 0 is the newest
                     return m_poseRing[(m_poseRingHead + kPoseRing - 1 - k) % kPoseRing];
@@ -2243,7 +2588,50 @@ namespace {
         // Logs the frame's layer layout when it changes (at most every 2 s, 300 lines per process): type, flags, swapchain
         // size/format/array, sub-rect, quad size / FoV. For diagnosing apps whose UI or view lands in the wrong place.
         void LogLayersIfChanged(const std::vector<const ovrLayerHeader*>& layers) {
-            if (m_layerLogs >= 300) {
+            // H2: called on every frame. With no debug sink the line could not be written: nothing is built (the state below then stays at the last
+            // layout that was compared, so the first frame after debug turns on is compared against it and a layout that changed meanwhile is logged).
+            if (m_layerLogs >= 300 || !shimlog::DebugSink()) {
+                return;
+            }
+            // With a sink: a hash of the raw fields the line prints, and the text is built (lock, snprintf, allocations) only when the hash moved.
+            // Invariant: the hash covers every field the text depends on (a swapchain's description through its pointer and the count of swapchains
+            // created and destroyed, m_swapchainGen), so "same hash" implies "same text" and the lines written are the ones the per-frame text
+            // comparison wrote. The hash is settled only when the text was compared equal or logged: a change inside the 2 s limit is retried.
+            uint64_t hash = 1469598103934665603ull;   // FNV-1a
+            auto mix = [&hash](const void* p, size_t n) {
+                const unsigned char* b = (const unsigned char*)p;
+                for (size_t i = 0; i < n; i++) {
+                    hash = (hash ^ b[i]) * 1099511628211ull;
+                }
+            };
+            {
+                const size_t count = layers.size();
+                const uint32_t gen = m_swapchainGen.load(std::memory_order_relaxed);
+                mix(&count, sizeof(count));
+                mix(&gen, sizeof(gen));
+                for (const ovrLayerHeader* h : layers) {
+                    const int type = h ? (int)h->Type : -1;
+                    mix(&type, sizeof(type));
+                    if (!h) {
+                        continue;
+                    }
+                    mix(&h->Flags, sizeof(h->Flags));
+                    const auto* l = (const ovrLayer_Union*)h;
+                    if (h->Type == ovrLayerType_EyeFov || h->Type == ovrLayerType_EyeFovDepth) {
+                        mix(l->EyeFov.ColorTexture, sizeof(l->EyeFov.ColorTexture));
+                        mix(l->EyeFov.Viewport, sizeof(l->EyeFov.Viewport));
+                        mix(&l->EyeFov.Fov[0], sizeof(l->EyeFov.Fov[0]));
+                    } else if (h->Type == ovrLayerType_Quad || h->Type == ovrLayerType_Cylinder) {
+                        mix(&l->Quad.ColorTexture, sizeof(l->Quad.ColorTexture));
+                        mix(&l->Quad.Viewport, sizeof(l->Quad.Viewport));
+                        mix(&l->Quad.QuadSize, sizeof(l->Quad.QuadSize));
+                        mix(&l->Quad.QuadPoseCenter.Position, sizeof(l->Quad.QuadPoseCenter.Position));
+                    } else if (h->Type == ovrLayerType_Cube) {
+                        mix(&l->Cube.CubeMapTexture, sizeof(l->Cube.CubeMapTexture));
+                    }
+                }
+            }
+            if (m_layerHashValid && hash == m_layerHash) {
                 return;
             }
             std::string sig;
@@ -2289,52 +2677,17 @@ namespace {
                 }
             }
             const double now = QpcSeconds();
-            if (sig != m_lastLayerSig && now - m_lastLayerLogS >= 2.0) {
+            if (sig == m_lastLayerSig) {
+                m_layerHash = hash;   // raw fields moved, the printed text did not (a quad that drifts by less than a centimetre)
+                m_layerHashValid = true;
+            } else if (now - m_lastLayerLogS >= 2.0) {
                 m_lastLayerSig = sig;
                 m_lastLayerLogS = now;
                 m_layerLogs++;
+                m_layerHash = hash;
+                m_layerHashValid = true;
                 ShimLog("layers (%zu):%s", layers.size(), sig.c_str());
             }
-        }
-
-        void ProcessActionKeys() {
-#define ACTION_KEY(label, key, action)                                                                                 \
-    static bool wasCtrl##label##Pressed = false;                                                                       \
-    const bool isCtrl##label##Pressed = GetAsyncKeyState(key) < 0;                                                     \
-    if (!wasCtrl##label##Pressed && isCtrl##label##Pressed) {                                                          \
-        action();                                                                                                      \
-    }                                                                                                                  \
-    wasCtrl##label##Pressed = isCtrl##label##Pressed;
-
-            OVR::Posef transform = OVR::Posef::Identity();
-            ACTION_KEY(Reset, 'R', [&] {
-                std::unique_lock lock(m_hmdPoseMutex);
-                m_hmdPose.ThePose = OVR::Posef::Identity();
-            });
-            ACTION_KEY(Forward, 'W', [&] { transform.Translation.z = -0.1f; });
-            ACTION_KEY(Left, 'A', [&] { transform.Translation.x = -0.1f; });
-            ACTION_KEY(Backward, 'S', [&] { transform.Translation.z = 0.1f; });
-            ACTION_KEY(Right, 'D', [&] { transform.Translation.x = 0.1f; });
-            ACTION_KEY(TurnLeft, 'Q', [&] { transform.Rotation = OVR::Quatf::FastFromRotationVector({0, 0.1f, 0}); });
-            ACTION_KEY(TurnRight, 'E', [&] { transform.Rotation = OVR::Quatf::FastFromRotationVector({0, -0.1f, 0}); });
-            std::unique_lock lock(m_hmdPoseMutex);
-            m_hmdPose.ThePose = OVR::Posef(m_hmdPose.ThePose) * transform;
-
-            std::unique_lock lock2(m_controllerMutex);
-            m_controllerButtons.IndexTriggerRaw[0] = GetAsyncKeyState('U') < 0 ? 1.f : 0.f;
-            if (GetAsyncKeyState('I') < 0) {
-                m_controllerButtons.Buttons |= ovrButton_Enter;
-            } else {
-                m_controllerButtons.Buttons &= ~ovrButton_Enter;
-            }
-            m_controllerButtons.IndexTriggerRaw[1] = GetAsyncKeyState('O') < 0 ? 1.f : 0.f;
-            if (GetAsyncKeyState('P') < 0) {
-                m_controllerButtons.Buttons |= ovrButton_A;
-            } else {
-                m_controllerButtons.Buttons &= ~ovrButton_A;
-            }
-            m_controllerPose[0].ThePose = OVR::Posef(m_hmdPose.ThePose) * k_HeadToLeftController;
-            m_controllerPose[1].ThePose = OVR::Posef(m_hmdPose.ThePose) * k_HeadToRightController;
         }
 
         ovrPoseStatef PropagatePose(const ovrPoseStatef& pose, double time) const {
@@ -2372,7 +2725,7 @@ namespace {
             const bool opened = OpenIpc(m_ipc);
             if (opened) shimlog::SetRing(m_ipc.state);   // the shim's lines go to the host from here on
             if (!opened) {
-                m_ipc = {}; // run standalone (keyboard-driven, like OVRNull)
+                m_ipc = {}; // run standalone: the head stays at the identity pose, nothing reaches a headset (OVRNull's keyboard mode is gone)
                 ShimLog("start: %s: host IPC not available (alvr_host not running, or a different IPC version): standalone", exe);
                 shimlog::General("WARN", "AirFrameXR host not reachable (not running, or a different version): this game will not reach the headset");
                 return;
@@ -2380,6 +2733,7 @@ namespace {
             {
                 const std::wstring name = shimlog::ExeName();
                 wcsncpy_s(m_ipc.state->shim.appExe, name.c_str(), _TRUNCATE);
+                m_ipc.state->shim.vrGuard = 0;   // this game's own findings only (VrGuardCheck)
                 // the desktop mirror (mirrordesktop.exe, an app like any other) holds the headset between games: any other app starting tells it to leave
                 if (_wcsicmp(name.c_str(), L"mirrordesktop.exe") != 0) {
                     if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\AirFrameXR_GameStarting")) { SetEvent(ev); CloseHandle(ev); ShimLog("start: told the desktop mirror to leave"); }
@@ -2392,9 +2746,7 @@ namespace {
                     m_ipc.state->host.clientConnected ? "connected" : "not connected yet");
             m_ipc.state->shim.shimAlive = 1;
             // Like SteamVR, wait for the headset (streaming client) before presenting a device.
-            wchar_t buf[16];
-            const DWORD n = GetEnvironmentVariableW(L"OVRSHIM_WAIT_S", buf, 16);
-            const double waitS = n ? _wtof(buf) : 20.0;
+            const double waitS = 20.0;
             const double t0 = QpcSeconds();
             while (!m_ipc.state->host.clientConnected && QpcSeconds() - t0 < waitS) {
                 Sleep(50);
@@ -2532,9 +2884,6 @@ namespace {
             }
             D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
             winrt::check_hresult(m_submissionDevice->CreateQuery(&qd, m_doneQuery.ReleaseAndGetAddressOf()));
-            m_ipc.state->shim.sbsWidth = (int32_t)m_sbsWidth;
-            m_ipc.state->shim.sbsHeight = (int32_t)m_sbsHeight;
-            m_ipc.state->shim.sbsFormat = (uint32_t)fmt;
             ShimLog("ring: encoding gamma %.2f; %u x %u %s-bit, %.2f Hz, fov L(%.3f %.3f %.3f %.3f) R(%.3f %.3f %.3f %.3f) tan", m_encodingGamma, m_sbsWidth, m_sbsHeight,
                     h.encodeBits == 10 ? "10" : "8", m_displayRate, m_eyeFov[0].LeftTan, m_eyeFov[0].RightTan, m_eyeFov[0].UpTan,
                     m_eyeFov[0].DownTan, m_eyeFov[1].LeftTan, m_eyeFov[1].RightTan, m_eyeFov[1].UpTan, m_eyeFov[1].DownTan);
@@ -2595,219 +2944,178 @@ namespace {
             return false;
         }
 
-        // Reads the host's latest head pose (seqlock) as an ovrPoseStatef stamped with the shim-clock receive time.
-        bool ReadHostHead(ovrPoseStatef& out, uint64_t& clientTsNs) const {
-            if (!m_ipc.state) {
-                return false;
+        // H4. The host publishes the head and the hands under one seqlock (ipc.h headSeq: odd while its thread writes). A read that cannot get a
+        // stable copy used to give up after 8 tries (well under a microsecond): with the writer preempted in mid-write the game then got the
+        // stand-in pose for that call (the identity for the head: one frame rendered at the origin; "not tracked" for a hand: the controller
+        // jumped to its place by the head). Now: the read retries for kPoseReadSpinS, and when that fails it returns the last pose that was read
+        // successfully, which is what the game would have got had the host not published since (the same sample, extrapolated to the asked time).
+        static constexpr double kPoseReadSpinS = 200e-6;
+        // The last good read, shared by every thread that reads poses, without a lock: a seqlock of our own. A writer that finds another writer
+        // at work (seq odd, or the compare-exchange lost) skips its store: the other thread is storing a read as fresh as its own, so no thread
+        // ever waits here. Invariant: a reader uses a copy only when seq was even and unchanged around it, so it never returns a torn pose.
+        struct KeptPose {
+            std::atomic<uint32_t> seq{0};
+            bool have{false};      // a read has succeeded
+            bool tracked{false};   // (hands) the host said the hand was tracked at that read
+            ovrPoseStatef pose{};
+            uint64_t clientTsNs{0};
+        };
+        mutable KeptPose m_keptHead, m_keptHand[ovrHand_Count];
+        mutable std::atomic<uint64_t> m_poseKeptHead{0}, m_poseKeptHand{0};   // reads answered from the kept pose (the frames statistics line)
+
+        static void KeepPose(KeptPose& k, bool tracked, const ovrPoseStatef& pose, uint64_t clientTsNs) {
+            uint32_t s = k.seq.load(std::memory_order_relaxed);
+            if ((s & 1) || !k.seq.compare_exchange_strong(s, s + 1, std::memory_order_acquire)) {
+                return;
             }
-            const auto& h = m_ipc.state->host;
+            k.have = true;
+            k.tracked = tracked;
+            k.pose = pose;
+            k.clientTsNs = clientTsNs;
+            k.seq.store(s + 2, std::memory_order_release);
+        }
+
+        // False when nothing was kept yet (or a writer was at work on each of the few tries: the caller's stand-in, as before H4).
+        static bool TakeKeptPose(const KeptPose& k, bool& tracked, ovrPoseStatef& pose, uint64_t& clientTsNs) {
             for (int attempt = 0; attempt < 8; attempt++) {
-                const uint64_t s1 = h.headSeq;
-                if (s1 & 1 || s1 == 0) {
+                const uint32_t s = k.seq.load(std::memory_order_acquire);
+                if (s & 1) {
                     _mm_pause();
                     continue;
                 }
-                MemoryBarrier();
-                const airframexr_ipc::Pose p = h.head;
-                const double t = h.headHostTimeS;
-                const uint64_t ts = h.headClientTsNs;
-                float lv[3], av[3];
-                memcpy(lv, h.headLinVel, sizeof(lv));
-                memcpy(av, h.headAngVel, sizeof(av));
-                MemoryBarrier();
-                if (h.headSeq != s1) {
+                const bool have = k.have, wasTracked = k.tracked;
+                const ovrPoseStatef p = k.pose;
+                const uint64_t ts = k.clientTsNs;
+                if (k.seq.load(std::memory_order_acquire) != s) {
                     continue;
                 }
-                ovrPoseStatef pose{};
-                pose.ThePose.Orientation = {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]};
-                pose.ThePose.Position = {p.position[0], p.position[1], p.position[2]};
-                pose.LinearVelocity = {lv[0], lv[1], lv[2]};
-                pose.AngularVelocity = {av[0], av[1], av[2]};
-                pose.TimeInSeconds = t;
-                out = pose;
+                if (!have) {
+                    return false;
+                }
+                tracked = wasTracked;
+                pose = p;
                 clientTsNs = ts;
                 return true;
             }
             return false;
         }
 
-        // Head sample for the next frame. The latest sample is not always the right one: the app is released at some phase
-        // relative to the arrival of the client's samples (one per display period), and when that phase drifts across the
-        // arrival, two consecutive frames read the same sample and the next one jumps two (duplicate timestamp, then a skip:
-        // a missing frame and a repeat on the headset). So samples are consumed in order, one per frame: the oldest one newer
-        // than the last consumed; when none is newer the frame waits briefly for the sample to arrive; when the app has fallen
-        // two or more samples behind it jumps to the newest but one (catch-up).
-        bool SelectHostHead(ovrPoseStatef& out, uint64_t& clientTsNs, double absTime) const {
+        // One more try at the host's seqlock? The first failure starts the clock (no clock read on the normal path), later ones compare with it.
+        static bool PoseRetry(double& t0) {
+            const double now = QpcSeconds();
+            if (t0 == 0.0) {
+                t0 = now;
+            } else if (now - t0 > kPoseReadSpinS) {
+                return false;
+            }
+            _mm_pause();
+            return true;
+        }
+
+        // Reads the host's latest head pose (seqlock) as an ovrPoseStatef stamped with the shim-clock receive time. False only when there is no
+        // host, or before the first successful read (the caller's stand-in pose).
+        bool ReadHostHead(ovrPoseStatef& out, uint64_t& clientTsNs) const {
             if (!m_ipc.state) {
                 return false;
             }
-            using namespace airframexr_ipc;
             const auto& h = m_ipc.state->host;
-            // one sample per frame, keyed by the display time the app asks the pose for (an app or VDXR reads the head pose several
-            // times per frame, and pipelined engines read frame N+1's pose before submitting N): the same time gets the same sample
-            for (const auto& e : m_poseCache) {
-                if (e.ts != 0 && std::abs(e.absTime - absTime) < 1e-4) {
-                    out = e.pose;
-                    clientTsNs = e.ts;
-                    m_selPredicted = e.predicted;
-                    m_selRepeated = e.repeated;
-                    return true;
+            const volatile uint64_t& seq = h.headSeq;   // shared memory: read it afresh every time
+            double t0 = 0.0;
+            for (;;) {
+                const uint64_t s1 = seq;
+                if (s1 == 0) {
+                    break;   // the host has published nothing yet: nothing to wait for
+                }
+                if (!(s1 & 1)) {
+                    MemoryBarrier();
+                    const airframexr_ipc::Pose p = h.head;
+                    const double t = h.headHostTimeS;
+                    const uint64_t ts = h.headClientTsNs;
+                    float lv[3], av[3];
+                    memcpy(lv, h.headLinVel, sizeof(lv));
+                    memcpy(av, h.headAngVel, sizeof(av));
+                    MemoryBarrier();
+                    if (seq == s1) {
+                        ovrPoseStatef pose{};
+                        pose.ThePose.Orientation = {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]};
+                        pose.ThePose.Position = {p.position[0], p.position[1], p.position[2]};
+                        pose.LinearVelocity = {lv[0], lv[1], lv[2]};
+                        pose.AngularVelocity = {av[0], av[1], av[2]};
+                        pose.TimeInSeconds = t;
+                        KeepPose(m_keptHead, true, pose, ts);
+                        out = pose;
+                        clientTsNs = ts;
+                        return true;
+                    }
+                }
+                if (!PoseRetry(t0)) {
+                    break;
                 }
             }
-            static const double trackWaitEnv = EnvDouble("OVRSHIM_TRACK_WAIT_MS", -1.0); // lab override of the host setting
-            const double trackWaitS = (trackWaitEnv >= 0 ? trackWaitEnv : (h.headWaitMs > 0 ? h.headWaitMs : 3.0)) * 1e-3; // how long a frame waits for its head sample before reusing/predicting
-            const double waitUntil = QpcSeconds() + trackWaitS;
-            for (;;) {
-                HeadSample c[kHeadHist + 1]{}; // newest first
-                bool ok = false;
-                for (int attempt = 0; attempt < 8 && !ok; attempt++) {
-                    const uint64_t s1 = h.headSeq;
-                    if (s1 & 1 || s1 == 0) {
-                        _mm_pause();
-                        continue;
-                    }
-                    MemoryBarrier();
-                    c[0].clientTsNs = h.headClientTsNs;
-                    c[0].hostTimeS = h.headHostTimeS;
-                    c[0].head = h.head;
-                    memcpy(c[0].linVel, h.headLinVel, 12);
-                    memcpy(c[0].angVel, h.headAngVel, 12);
-                    for (int k = 0; k < kHeadHist; k++) {
-                        c[k + 1] = h.headHist[k];
-                    }
-                    MemoryBarrier();
-                    ok = h.headSeq == s1;
-                }
-                if (!ok) {
-                    return false;
-                }
-                const uint64_t last = m_lastConsumedTs;
-                if (c[0].clientTsNs + 200000000ull < last) { // (a predicted timestamp may run a few periods ahead of the real samples)
-                    m_lastConsumedTs = 0; // the client's clock restarted
-                    m_consumeLagStreak = 0;
-                    continue;
-                }
-                int newer = 0; // samples newer than the last consumed (newest first: c[0..newer-1])
-                while (newer < kHeadHist + 1 && c[newer].clientTsNs > last + 1000000ull && c[newer].clientTsNs != 0) { // 1 ms: the real sample for a predicted timestamp is not a new one
-                    newer++;
-                }
-                if (newer == 0 && last != 0 && QpcSeconds() < waitUntil) {
-                    Sleep(0); // the sample for this frame is still in flight
-                    _mm_pause();
-                    continue;
-                }
-                int pick = 0;
-                static const bool predictEnv = EnvSet("OVRSHIM_PREDICT_MISSING");
-                const bool predictMissing = predictEnv || h.predictMissingHead > 0.f;
-                if (predictMissing && newer == 0 && last != 0 && c[0].clientTsNs != 0 && c[1].clientTsNs != 0 && c[0].clientTsNs > c[1].clientTsNs) {
-                    // The sample for this frame is late (uplink): rather than render a second frame with the previous sample (a
-                    // duplicate timestamp, then a jump of two when the late ones arrive) stamp the frame with the timestamp the
-                    // client's next sample will carry (the client's tick period is regular) and extrapolate the head to it from the
-                    // last two samples. The client holds its own pose for that timestamp, whenever the sample reaches us.
-                    const double dtc = (double)(c[0].clientTsNs - c[1].clientTsNs);
-                    if (dtc > 5e6 && dtc < 20e6) {
-                        const uint64_t tsNew = last + (uint64_t)dtc;
-                        const double k = (double)(tsNew - c[0].clientTsNs) / dtc;
-                        if (k <= 4.0) {
-                            const OVR::Quatf q0(c[0].head.orientation[0], c[0].head.orientation[1], c[0].head.orientation[2], c[0].head.orientation[3]);
-                            const OVR::Quatf q1(c[1].head.orientation[0], c[1].head.orientation[1], c[1].head.orientation[2], c[1].head.orientation[3]);
-                            const OVR::Quatf rel = q0 * q1.Inverted();
-                            const float vl = std::sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z);
-                            OVR::Quatf qn = q0;
-                            if (vl > 1e-9f) {
-                                const float ang = 2.f * std::atan2(vl, rel.w);
-                                qn = (OVR::Quatf(OVR::Vector3f(rel.x / vl, rel.y / vl, rel.z / vl), ang * (float)k) * q0).Normalized();
-                            }
-                            out = {};
-                            out.ThePose.Orientation = {qn.x, qn.y, qn.z, qn.w};
-                            for (int a = 0; a < 3; a++) {
-                                (&out.ThePose.Position.x)[a] = c[0].head.position[a] + (float)k * (c[0].head.position[a] - c[1].head.position[a]);
-                            }
-                            out.LinearVelocity = {c[0].linVel[0], c[0].linVel[1], c[0].linVel[2]};
-                            out.AngularVelocity = {c[0].angVel[0], c[0].angVel[1], c[0].angVel[2]};
-                            out.TimeInSeconds = c[0].hostTimeS;
-                            clientTsNs = tsNew;
-                            m_lastConsumedTs = tsNew;
-                            m_consumePredicted++;
-                            m_selPredicted = 1;
-                            m_selRepeated = 0;
-                            m_poseCache[m_poseCacheNext] = {absTime, out, clientTsNs, 1, 0};
-                            m_poseCacheNext = (m_poseCacheNext + 1) % 4;
-                            return true;
-                        }
-                    }
-                }
-                if (last == 0 || newer == 0) {
-                    pick = 0;
-                    if (newer == 0 && last != 0) {
-                        m_consumeRepeats++;
-                    }
-                } else if (newer >= 3 || (newer == 2 && m_consumeLagStreak >= 2)) {
-                    pick = 0; // behind by two or more samples (or lagging steadily): catch up to the newest
-                    m_consumeLagStreak = 0;
-                    m_consumeSkips++;
-                } else {
-                    pick = newer - 1; // the oldest unconsumed
-                    m_consumeLagStreak = newer == 2 ? m_consumeLagStreak + 1 : 0;
-                }
-                const HeadSample& sm = c[pick];
-                m_lastConsumedTs = std::max<uint64_t>(m_lastConsumedTs, sm.clientTsNs);
-                out = {};
-                out.ThePose.Orientation = {sm.head.orientation[0], sm.head.orientation[1], sm.head.orientation[2], sm.head.orientation[3]};
-                out.ThePose.Position = {sm.head.position[0], sm.head.position[1], sm.head.position[2]};
-                out.LinearVelocity = {sm.linVel[0], sm.linVel[1], sm.linVel[2]};
-                out.AngularVelocity = {sm.angVel[0], sm.angVel[1], sm.angVel[2]};
-                out.TimeInSeconds = sm.hostTimeS;
-                clientTsNs = sm.clientTsNs;
-                m_selPredicted = 0;
-                m_selRepeated = (last != 0 && newer == 0) ? 1 : 0;
-                m_poseCache[m_poseCacheNext] = {absTime, out, clientTsNs, m_selPredicted, m_selRepeated};
-                m_poseCacheNext = (m_poseCacheNext + 1) % 4;
+            bool tracked = false;
+            if (TakeKeptPose(m_keptHead, tracked, out, clientTsNs)) {
+                m_poseKeptHead.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
+            return false;
         }
 
-        // Reads one hand from the host under the same seqlock as the head (no torn pose). False if the hand is not tracked.
+        // Reads one hand from the host under the same seqlock as the head (no torn pose). False if the hand is not tracked (when the read
+        // fails: if it was not at the last successful read, H4).
         bool ReadHostHand(int side, ovrPoseStatef& out) const {
             const auto& h = m_ipc.state->host;
-            for (int attempt = 0; attempt < 8; attempt++) {
-                const uint64_t s1 = h.headSeq;
-                if (s1 & 1) {
-                    _mm_pause();
-                    continue;
-                }
-                MemoryBarrier();
-                const uint32_t valid = h.handValid[side];
-                const airframexr_ipc::Pose p = h.hand[side];
-                float lv[3], av[3];
-                memcpy(lv, h.handLinVel[side], sizeof(lv));
-                memcpy(av, h.handAngVel[side], sizeof(av));
-                const double t = h.headHostTimeS;
-                MemoryBarrier();
-                if (h.headSeq != s1) {
-                    continue;
-                }
-                if (!valid) {
-                    return false;
-                }
-                out = {};
-                out.ThePose.Orientation = {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]};
-                out.ThePose.Position = {p.position[0], p.position[1], p.position[2]};
-                {
-                    // ALVR (OpenVR Touch) -> LibOVR Touch pose convention, see ipc.h handOffsetQuat
-                    const float* oq = h.handOffsetQuat[side];
-                    if (oq[0] != 0.f || oq[1] != 0.f || oq[2] != 0.f || oq[3] != 0.f) {
-                        const OVR::Quatf offQ(oq[0], oq[1], oq[2], oq[3]);
-                        const OVR::Vector3f offP(h.handOffsetPos[side][0], h.handOffsetPos[side][1], h.handOffsetPos[side][2]);
-                        const OVR::Quatf q = OVR::Quatf(out.ThePose.Orientation) * offQ;
-                        out.ThePose.Orientation = q.Normalized();
-                        out.ThePose.Position = OVR::Vector3f(out.ThePose.Position) + q.Rotate(offP);
+            const volatile uint64_t& seq = h.headSeq;
+            double t0 = 0.0;
+            for (;;) {
+                const uint64_t s1 = seq;
+                if (!(s1 & 1)) {
+                    MemoryBarrier();
+                    const uint32_t valid = h.handValid[side];
+                    const airframexr_ipc::Pose p = h.hand[side];
+                    float lv[3], av[3];
+                    memcpy(lv, h.handLinVel[side], sizeof(lv));
+                    memcpy(av, h.handAngVel[side], sizeof(av));
+                    const double t = h.headHostTimeS;
+                    MemoryBarrier();
+                    if (seq == s1) {
+                        if (!valid) {
+                            KeepPose(m_keptHand[side], false, ovrPoseStatef{}, 0);
+                            return false;
+                        }
+                        out = {};
+                        out.ThePose.Orientation = {p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]};
+                        out.ThePose.Position = {p.position[0], p.position[1], p.position[2]};
+                        {
+                            // ALVR (OpenVR Touch) -> LibOVR Touch pose convention, see ipc.h handOffsetQuat
+                            const float* oq = h.handOffsetQuat[side];
+                            if (oq[0] != 0.f || oq[1] != 0.f || oq[2] != 0.f || oq[3] != 0.f) {
+                                const OVR::Quatf offQ(oq[0], oq[1], oq[2], oq[3]);
+                                const OVR::Vector3f offP(h.handOffsetPos[side][0], h.handOffsetPos[side][1], h.handOffsetPos[side][2]);
+                                const OVR::Quatf q = OVR::Quatf(out.ThePose.Orientation) * offQ;
+                                out.ThePose.Orientation = q.Normalized();
+                                out.ThePose.Position = OVR::Vector3f(out.ThePose.Position) + q.Rotate(offP);
+                            }
+                        }
+                        out.LinearVelocity = {lv[0], lv[1], lv[2]};
+                        out.AngularVelocity = {av[0], av[1], av[2]};
+                        out.TimeInSeconds = t;
+                        KeepPose(m_keptHand[side], true, out, 0);
+                        return true;
                     }
                 }
-                out.LinearVelocity = {lv[0], lv[1], lv[2]};
-                out.AngularVelocity = {av[0], av[1], av[2]};
-                out.TimeInSeconds = t;
-                return true;
+                if (!PoseRetry(t0)) {
+                    break;
+                }
+            }
+            bool tracked = false;
+            ovrPoseStatef kept;
+            uint64_t ts = 0;
+            if (TakeKeptPose(m_keptHand[side], tracked, kept, ts)) {
+                m_poseKeptHand.fetch_add(1, std::memory_order_relaxed);
+                if (tracked) {
+                    out = kept;
+                }
+                return tracked;
             }
             return false;
         }
@@ -2815,17 +3123,15 @@ namespace {
         ovrPoseStatef GetHmdPose(double absTime) const override {
             ovrPoseStatef latched;
             uint64_t clientTs = 0;
-            // Default: the latest head sample. In-order consumption with a wait or a predicted timestamp (SelectHostHead) is opt-in
-            // (video.predict_missing_head, or OVRSHIM_INORDER_POSE for the lab): against the real headset the "next" sample is often
-            // not there yet (20-60 % of frames waited then repeated) and a predicted timestamp matches one of the client's own only
-            // 16 % of the time (its timestamps jitter by tens of ns), so the client reprojects with the wrong pose.
-            static const bool inOrderEnv = EnvSet("OVRSHIM_INORDER_POSE");
-            const bool legacyPose = !(inOrderEnv || (m_ipc.state && (m_ipc.state->host.predictMissingHead > 0.f)));
-            if (legacyPose ? ReadHostHead(latched, clientTs) : SelectHostHead(latched, clientTs, absTime)) {
+            // The latest head sample. (Consuming the samples in order, with a wait or a predicted timestamp for a late one, was tried and
+            // removed: against the real headset the "next" sample is often not there yet, 20-60 % of frames waited then repeated, and a
+            // predicted timestamp matched one of the client's own only 16 % of the time; docs/PERFORMANCE_FINDINGS.md.)
+            if (ReadHostHead(latched, clientTs)) {
                 // Remember which client tracking sample the app is about to render with: the frame it submits
                 // must carry this timestamp so the headset can reproject against the right pose.
                 m_lastPoseClientTsNs = clientTs;
             } else {
+                // no host, or no head pose read from it yet: the identity (H4: a read that fails later returns the last good pose instead)
                 std::shared_lock lock(m_hmdPoseMutex);
                 latched = m_hmdPose;
             }
@@ -2834,7 +3140,7 @@ namespace {
                 std::lock_guard lock(m_lastHeadMutex);
 #ifdef AIRFRAMEXR_TELEMETRY
                 if (clientTs) {
-                    m_readRing[m_readNext] = {clientTs, absTime, QpcSeconds(), latched.TimeInSeconds, legacyPose ? 0 : m_selPredicted, legacyPose ? 0 : m_selRepeated,
+                    m_readRing[m_readNext] = {clientTs, absTime, QpcSeconds(), latched.TimeInSeconds,
                         {latched.ThePose.Orientation.x, latched.ThePose.Orientation.y, latched.ThePose.Orientation.z, latched.ThePose.Orientation.w},
                         {latched.ThePose.Position.x, latched.ThePose.Position.y, latched.ThePose.Position.z}};
                     m_readNext = (m_readNext + 1) % 8;
@@ -2951,6 +3257,8 @@ namespace {
         ComPtr<ID3D11PixelShader> m_layerCubePS;
         ComPtr<ID3D11Buffer> m_layerConstantsBuffer;
         ComPtr<ID3D11RasterizerState> m_noCullState;
+        uint64_t m_composeOnePass{0}, m_composeTwoPass{0};    // frames composed by each path (the frames statistics line)
+        static constexpr int kCylinderSegments = 64;          // cylinder tessellation (ComposeLayers)
         ComPtr<ID3D11Texture2D> m_linearTex;
         ComPtr<ID3D11RenderTargetView> m_linearRTV;
         ComPtr<ID3D11ShaderResourceView> m_linearSRV;
@@ -2989,23 +3297,13 @@ namespace {
         mutable std::mutex m_frameMutex;
         long long m_lastSignaledVsync{};
         double m_prevHostTickS{0.0};
-        bool m_phaseFresh{true};
-        mutable int m_gpdtTrace{0};
-        mutable std::atomic<uint64_t> m_lastConsumedTs{0};
-        mutable int m_consumeLagStreak{0};
-        struct PoseCacheEntry { double absTime; ovrPoseStatef pose; uint64_t ts; int predicted; int repeated; };
-        struct PoseRead { uint64_t ts; double absTime, tRead, tArrive; int predicted, repeated; float sq[4], sp[3]; };
+#ifdef AIRFRAMEXR_TELEMETRY   // the frame trace's record of the poses the app read (guarded by m_lastHeadMutex)
+        struct PoseRead { uint64_t ts; double absTime, tRead, tArrive; float sq[4], sp[3]; };
         mutable PoseRead m_readRing[8]{};
         mutable int m_readNext{0};
-        mutable int m_selPredicted{0}, m_selRepeated{0};
-        mutable PoseCacheEntry m_poseCache[4]{};
-        mutable int m_poseCacheNext{0};
-        mutable uint64_t m_consumeRepeats{0}, m_consumeSkips{0}, m_consumePredicted{0};
-        mutable int m_hmdTrace{0};
-        mutable uint64_t m_hmdTraceLastTs{0};
+#endif
         mutable std::mutex m_displayMutex;
         std::atomic<bool> m_rsDisplayTimeOwned{false};
-        uint64_t m_vsyncCoalesced{0};
         long long m_lastWaitedFrame{};
         std::atomic<bool> m_submittedSinceWait{false};
         uint64_t m_waitCalls{0}, m_waitWaited{0}, m_waitRepeatedIndex{0}, m_waitTimeouts{0};
@@ -3015,6 +3313,9 @@ namespace {
         std::string m_lastLayerSig;
         double m_lastLayerLogS{0};
         int m_layerLogs{0};
+        uint64_t m_layerHash{0};                   // LogLayersIfChanged: the hash of the layout whose text was last compared equal or logged
+        bool m_layerHashValid{false};
+        std::atomic<uint32_t> m_swapchainGen{0};   // swapchains created + destroyed (a new swapchain can reuse a destroyed one's address)
         double m_nextFramePredictedDisplayTime{0.0};
         double m_vsyncInterval{1.0 / 72.0}; // latest tick-to-tick interval (host-scheduled), nominal until the host reports one
         std::condition_variable m_frameVsync;
@@ -3039,21 +3340,31 @@ namespace {
             m_releaseQueue.pop_front();
             return r;
         }
+        // H5 (WaitForVsync): the release time is met by a sleep that stops kReleaseSleepMarginS short of it, then a spin of at most kReleaseSpinMaxS
+        static constexpr double kReleaseSleepMarginS = 0.001, kReleaseSpinMaxS = 0.0015;
         uint64_t m_capHolds{0};                    // releases the fps cap (ipc appMinPeriodUs) pushed past their boundary
         ovrPosef m_dupLastPose[2]{};               // render poses of the previous submitted frame (duplicate-frame check, SubmitFrame)
         bool m_dupPoseValid{false};
         uint32_t m_dupWinTotal{0}, m_dupWinSeen{0}, m_dupPatternWindows{0};
-        double m_dupLastPassS{0.0};                // when SubmitFrame last let a frame through while the duplicate check ran
         std::atomic<int> m_dupPerReal{0};          // confirmed duplicate pattern: extra submits per real frame (1 or 2), 0 = none (the fix idles)
         std::atomic<int> m_freeBudget{0};          // waits after the last real submit that return at once (WaitForVsync)
         uint64_t m_freeWaits{0};                   // waits of a duplicate cycle returned at once (pacing fix)
         bool m_vdxrInfoNoneLogged{false};          // the "no per-frame facts from the runtime" line was printed once (vdxrinfo)
-        uint64_t m_dupSeen{0}, m_dupDropped{0};    // frames with the previous frame's exact render poses / of those, the ones not published
+        uint64_t m_dupSeen{0}, m_dupDropped{0};    // submits the repeat decision called repeats / dropped (always 0 since 2026-11-24: nothing is dropped; kept for the log format)
+        // frame-identity lab (ipc labIdentity, SubmitFrame; the identity statistics line): submits, those without runtime facts or with several,
+        // same poses with an image released, new poses with nothing released, and the ones arm 2 sent with the previous frame's timestamp
+        uint64_t m_idSubmits{0}, m_idNoFacts{0}, m_idMultiFacts{0}, m_idSamePoseReleased{0}, m_idStalePose{0}, m_idRestamped{0};
+        uint64_t m_idLastTs{0};                    // the timestamp the previous published frame left with
+        bool m_idHaveLastTs{false};
         std::atomic<double> m_appTimeS{0.004};     // envelope of release -> frame GPU-complete (published), seconds
         long long m_lastTargetBoundary{0};         // boundary (tick index) the last release aimed at: one release per boundary
         double m_latestTickS{0.0};                 // shim-clock time of the host's latest display tick (under m_frameMutex)
         std::atomic<uint64_t> m_releases{0}, m_releasesLate{0}, m_slotBusyWaits{0};
         uint64_t m_gpuThrottleTimeouts{0};
+        // frames whose GPU completion took over 50 ms (the publisher or the sync wait waited on), frames not sent because the GPU had not finished
+        // them (publisher stopping, or the sync wait's 1 s bound), and frames not sent because no ring slot was free (PickSlot kNoSlot)
+        std::atomic<uint64_t> m_gpuWaitsOver50ms{0}, m_framesGpuUnfinished{0};
+        uint64_t m_framesNoSlot{0};
         uint64_t m_gateHolds{0}, m_gateSuppressed{0}; // intake gate (WaitForVsync): releases skipped for a standing host queue, standing seen while quiet
         long long m_gateQuietUntil{0};                 // boundary index until which the gate stays quiet after a skip (its effect is still in flight)
         uint32_t m_nextSlot{0};                    // round-robin position of PickSlot
@@ -3118,7 +3429,7 @@ namespace ovrnull::driver {
 // only sizeof(pointer) bytes), the lookup failed every frame ("[XR] GetAduioDeviceGUIDFromIDString Failed.") and its
 // failure path corrupted the heap after a while (Unity games crashing in UnityOpenXR -> MMDevAPI -> PropVariantClear).
 // The headset's audio is ALVR's capture of the Windows default output, so that endpoint is the right answer; the default
-// input is the one ALVR's microphone feeds. stage11 removes OVRNull's versions of these two functions.
+// input is the one ALVR's microphone feeds. tools/remote/build_shim.ps1 removes OVRNull's versions of these two functions.
 namespace {
     struct EndpointIdCache {
         std::mutex mutex;
