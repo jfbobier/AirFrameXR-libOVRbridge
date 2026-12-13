@@ -62,6 +62,9 @@ const std::vector<Profile>& Profiles() {
         {0x59dacac4, "Arktika.1 (D3D11)",
          {{0x86c2bd, {0x74, 0x2c}, {0xeb, 0x2c}, "libovr loader: accept the runtime DLL even when its signature check did not pass (je -> jmp after cmp esi,1)"}},
          {}, {}},
+        {0x59cd7d9b, "Lone Echo 1 (D3D11, bin\\win7)",
+         {{0xa302bd, {0x74, 0x2c}, {0xeb, 0x2c}, "libovr loader: accept the runtime DLL even when its signature check did not pass (je -> jmp after cmp esi,1; same code shape as Arktika.1)"}},
+         {}, {}},
     };
     return p;
 }
