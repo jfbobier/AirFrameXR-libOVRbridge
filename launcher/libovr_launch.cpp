@@ -151,6 +151,11 @@ int wmain(int argc, wchar_t** argv) {
     }
     SetEnvironmentVariableW(L"LIBOVR_DLL_DIR", bridge.c_str());
     Log("LIBOVR_DLL_DIR = %ls", bridge.c_str());
+    {   // a game's statically linked imports (e.g. a platform layer needing LibOVRPlatform64_1.dll) are found through PATH, not LIBOVR_DLL_DIR
+        wchar_t cur[32768] = {};
+        GetEnvironmentVariableW(L"PATH", cur, 32768);
+        SetEnvironmentVariableW(L"PATH", (bridge + L";" + cur).c_str());
+    }
 
     uint32_t ts = 0;
     const Profile* profile = nullptr;

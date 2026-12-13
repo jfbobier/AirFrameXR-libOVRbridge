@@ -75,5 +75,9 @@ $vcvars = "$vc\VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $vcvars)) { throw 'vcvars64.bat not found' }
 cmd /c "`"$vcvars`" >nul && cl /nologo /O2 /MT /EHsc /W3 /Fo:`"$work\\`" /Fe:`"$dist\libovr_launch.exe`" `"$here\launcher\libovr_launch.cpp`" /link /SUBSYSTEM:CONSOLE" 2>&1 | Out-File -Encoding utf8 "$work\launcher_build.log"
 if (-not (Test-Path "$dist\libovr_launch.exe")) { Get-Content "$work\launcher_build.log" | Select-Object -Last 15; throw 'the launcher did not build' }
+# ---- the platform stub (LibOVRPlatform64_1.dll): lets a game's platform layer load; the launcher puts bin\ on PATH
+cmd /c "`"$vcvars`" >nul && cl /nologo /O2 /MT /LD /Fo:`"$work\\`" /Fe:`"$dist\bin\LibOVRPlatform64_1.dll`" `"$here\platformstub\platform_stub.cpp`"" 2>&1 | Out-File -Encoding utf8 "$work\platform_stub_build.log"
+if (-not (Test-Path "$dist\bin\LibOVRPlatform64_1.dll")) { Get-Content "$work\platform_stub_build.log" | Select-Object -Last 15; throw 'the platform stub did not build' }
+Remove-Item "$dist\bin\LibOVRPlatform64_1.exp", "$dist\bin\LibOVRPlatform64_1.lib" -ErrorAction SilentlyContinue
 Get-ChildItem $dist -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize
 Write-Host "flavour: $(if ($Debug) { 'debug' } else { 'release' })"
