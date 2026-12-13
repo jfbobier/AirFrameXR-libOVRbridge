@@ -197,6 +197,38 @@ ovr_GetTrackingState(ovrSession session, double absTime, ovrBool latencyMarker) 
     return trackingState;
 }
 
+// Rift-era games ask for the external tracking sensors and some refuse to run with none ("hardware error: sensors"). A headset streamed by AirFrameXR tracks
+// itself, so the bridge reports two virtual CV1-like sensors, connected and tracked, a metre and a half in front of the player facing them. Nothing
+// reads their pose for tracking; they only have to exist. (These replace OVRNull's stubs: build.ps1 drops those.)
+static constexpr unsigned int kVirtualTrackers = 2;
+
+OVR_PUBLIC_FUNCTION(unsigned int) ovr_GetTrackerCount(ovrSession session) {
+    return kVirtualTrackers;
+}
+
+OVR_PUBLIC_FUNCTION(ovrTrackerDesc) ovr_GetTrackerDesc(ovrSession session, unsigned int trackerDescIndex) {
+    ovrTrackerDesc desc{};
+    if (trackerDescIndex < kVirtualTrackers) {
+        desc.FrustumHFovInRadians = 1.7453f; // CV1 sensor: about 100 x 70 degrees, 0.4 to 2.5 m
+        desc.FrustumVFovInRadians = 1.2217f;
+        desc.FrustumNearZInMeters = 0.4f;
+        desc.FrustumFarZInMeters = 2.5f;
+    }
+    return desc;
+}
+
+OVR_PUBLIC_FUNCTION(ovrTrackerPose) ovr_GetTrackerPose(ovrSession session, unsigned int trackerPoseIndex) {
+    ovrTrackerPose pose{};
+    if (trackerPoseIndex < kVirtualTrackers) {
+        pose.TrackerFlags = ovrTracker_Connected | ovrTracker_PoseTracked;
+        // in front (-Z) of the origin, left and right, 1 m up, turned 180 degrees about Y so the sensor's -Z axis looks at the player
+        pose.Pose.Position = {trackerPoseIndex == 0 ? -0.6f : 0.6f, 1.0f, -1.5f};
+        pose.Pose.Orientation = {0.f, 1.f, 0.f, 0.f};
+        pose.LeveledPose = pose.Pose;
+    }
+    return pose;
+}
+
 // Not in the public headers: some games (Arktika.1) make their libovr loader require this export and refuse to start without it
 // (ovrError_LibLoad). The extra trailing argument (a sensor-data output in the Oculus runtime) is ignored here.
 OVR_PUBLIC_FUNCTION(ovrTrackingState)

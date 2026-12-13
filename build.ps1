@@ -41,10 +41,10 @@ $dst = "$vdxr\OVRShim"
 New-Item -ItemType Directory -Force $dst | Out-Null
 robocopy "$vdxr\OVRNull" $dst /E /XD bin obj /XF OVRNull.vcxproj OVRNull.vcxproj.user OVRNull.vcxproj.filters /NFL /NDL /NJH /NJS /NP | Out-Null
 Copy-Item "$here\shim\*" $dst -Force -Recurse
-# api.cpp implements ovr_SubmitControllerVibration and driver.cpp the audio endpoint strings: drop OVRNull's stubs of those functions
+# api.cpp implements ovr_SubmitControllerVibration and the virtual trackers, driver.cpp the audio endpoint strings: drop OVRNull's stubs of those functions
 $stubs = Get-Content "$dst\stubs.cpp" -Raw
-foreach ($fn in 'ovr_GetAudioDeviceOutGuidStr', 'ovr_GetAudioDeviceInGuidStr', 'ovr_SubmitControllerVibration') {
-  $re = 'OVR_PUBLIC_FUNCTION\(ovrResult\)\s*' + $fn + '\(.*?\r?\n\}\r?\n'
+foreach ($fn in 'ovr_GetAudioDeviceOutGuidStr', 'ovr_GetAudioDeviceInGuidStr', 'ovr_SubmitControllerVibration', 'ovr_GetTrackerCount', 'ovr_GetTrackerDesc', 'ovr_GetTrackerPose') {
+  $re = 'OVR_PUBLIC_FUNCTION\([^)]*\)\s*' + $fn + '\(.*?\r?\n\}\r?\n'
   if (-not [regex]::IsMatch($stubs, $re, 'Singleline')) { throw "cannot find $fn in OVRNull\stubs.cpp" }
   $stubs = [regex]::Replace($stubs, $re, '', 'Singleline')
 }
