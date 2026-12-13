@@ -1808,7 +1808,64 @@ namespace {
             m_submissionContext->PSSetShaderResources(0, 1, nullSRV);
         }
 
-        bool SubmitFrame(const std::vector<const ovrLayerHeader*>& layers) override {
+        // Older libovr games (Lone Echo 1, SDK of 2017) declare ovrLayerHeader as {Type, Flags} only, 8 bytes; the header this shim is built against
+        // appends 128 reserved bytes, so every member of such a game's layer sits 128 bytes earlier than the shim reads it (the swapchain pointers
+        // came out unknown, the viewports and the field of view garbage: a black picture). A layer whose first swapchain pointer is found at offset 8
+        // is converted into a copy in the current layout. A current-layout layer has reserved bytes there (zero), never a swapchain of ours.
+        // The members that follow the header are the same in both layouts, so the copy is one memcpy.
+        const std::vector<const ovrLayerHeader*>& ConvertLegacyLayers(const std::vector<const ovrLayerHeader*>& in,
+                                                                      std::vector<const ovrLayerHeader*>& out,
+                                                                      std::deque<ovrLayer_Union>& storage) {
+            constexpr size_t kOldHeader = 8;
+            constexpr size_t kNewHeader = sizeof(ovrLayerHeader);
+            bool any = false;
+            for (size_t i = 0; i < in.size(); i++) {
+                const ovrLayerHeader* h = in[i];
+                size_t size = 0;
+                if (h) {
+                    switch (h->Type) {
+                    case ovrLayerType_EyeFov: size = sizeof(ovrLayerEyeFov); break;
+                    case ovrLayerType_EyeFovDepth: size = sizeof(ovrLayerEyeFovDepth); break;
+                    case ovrLayerType_Quad: size = sizeof(ovrLayerQuad); break;
+                    case ovrLayerType_Cylinder: size = sizeof(ovrLayerCylinder); break;
+                    default: break;
+                    }
+                }
+                bool legacy = false;
+                if (size) {
+                    const unsigned char* b = (const unsigned char*)h;
+                    ovrTextureSwapChain first = nullptr;
+                    memcpy(&first, b + kOldHeader, sizeof(first));
+                    if (first) {
+                        std::shared_lock lock(m_swapchainMutex);
+                        legacy = m_swapchains.count(first) != 0;
+                    }
+                }
+                if (legacy && !any) {
+                    out.assign(in.begin(), in.end());
+                    any = true;
+                }
+                if (legacy) {
+                    storage.emplace_back();
+                    ovrLayer_Union& u = storage.back();
+                    memset(&u, 0, sizeof(u));
+                    u.Header.Type = h->Type;
+                    u.Header.Flags = h->Flags;
+                    memcpy((unsigned char*)&u + kNewHeader, (const unsigned char*)h + kOldHeader, size - kNewHeader);
+                    out[i] = &u.Header;
+                    static std::atomic<bool> s_logged{false};
+                    if (!s_logged.exchange(true)) {
+                        ShimLog("the game's layers use the old 8-byte layer header (libovr of its day): converted to the current layout");
+                    }
+                }
+            }
+            return any ? out : in;
+        }
+
+        bool SubmitFrame(const std::vector<const ovrLayerHeader*>& layersIn) override {
+            std::vector<const ovrLayerHeader*> layersConverted;
+            std::deque<ovrLayer_Union> layersStorage;
+            const std::vector<const ovrLayerHeader*>& layers = ConvertLegacyLayers(layersIn, layersConverted, layersStorage);
             TraceLocalActivity(local);
             TraceLoggingWriteStart(local, "HostDriver_SubmitFrame");
 #ifdef AIRFRAMEXR_TELEMETRY

@@ -62,7 +62,7 @@ $buildStart = Get-Date
 Push-Location $vdxr
 $env:CL = if ($Debug) { '' } else { '/DAIRFRAMEXR_RELEASE' }   # the release flavour compiles the per-frame telemetry out
 (Get-Item "$dst\driver.cpp").LastWriteTime = Get-Date
-& $msbuild 'OVRShim\OVRShim.vcxproj' /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$vdxr\\" /m /v:minimal /nologo 2>&1 | Out-File -Encoding utf8 "$work\shim_build.log"
+& $msbuild 'OVRShim\OVRShim.vcxproj' /t:Rebuild /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$vdxr\\" /m /v:minimal /nologo 2>&1 | Out-File -Encoding utf8 "$work\shim_build.log"
 Pop-Location
 $dll = "$vdxr\bin-shim\x64\Release\LibOVRRT64_1.dll"
 if (-not (Test-Path $dll) -or (Get-Item $dll).LastWriteTime -lt $buildStart) { Get-Content "$work\shim_build.log" | Select-String 'error' | Select-Object -First 20; throw 'the shim did not build (see build\shim_build.log)' }
