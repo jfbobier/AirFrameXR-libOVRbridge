@@ -1,7 +1,7 @@
 // Stub of the Oculus Platform SDK's LibOVRPlatform64_1.dll, for old libovr games whose platform layer (e.g. a pnsovr.dll with its entitlement check
 // patched out) links against it statically and cannot even load without it. There is no Oculus service behind this: every function does nothing and
 // returns 0 (null / false / no request / ovrPlatformInitialize_Success), except ovr_IsPlatformInitialized and ovr_IsEntitled (1). Online features (rooms, voice, friends) do not exist; single player does not
-// need them. Generated from the import table of such a pnsovr.dll (89 functions) plus the three the platform layer looks up at run time with GetProcAddress. MIT, like the rest of the bridge.
+// need them. Generated from the import table of such a pnsovr.dll (89 functions) plus the four the platform layer looks up at run time with GetProcAddress. MIT, like the rest of the bridge.
 #include <cstdint>
 #define STUB(name) extern "C" __declspec(dllexport) uint64_t name() { return 0; }
 STUB(ovr_Room_Join2)
@@ -96,4 +96,5 @@ STUB(ovr_OrgScopedID_GetID)
 // looked up by pnsovr.dll at run time (the Platform SDK's loader); a missing one is "Failed to initialize Oculus VR Platform Services API"
 STUB(ovr_PlatformInitializeWindows)                  // ovrPlatformInitializeResult: 0 = success
 STUB(ovr_PlatformInitializeStandaloneAccessToken)
+STUB(ovr_PopMessage)                                 // no message waiting
 extern "C" __declspec(dllexport) uint64_t ovr_IsEntitled() { return 1; }
