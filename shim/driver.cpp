@@ -3475,6 +3475,10 @@ namespace {
 
 namespace ovrnull::driver {
 
+    void BridgeLog(const char* line) {
+        ShimLog("%s", line);
+    }
+
     IDriver* CreateDriver() {
         return new HostDriver();
     }

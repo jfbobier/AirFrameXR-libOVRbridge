@@ -73,5 +73,6 @@ namespace ovrnull::driver {
     };
 
     IDriver* CreateDriver();
+    void BridgeLog(const char* line); // a debug-level line in the shim log (defined in driver.cpp)
 
 } // namespace ovrnull::driver

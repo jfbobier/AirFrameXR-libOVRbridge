@@ -41,7 +41,21 @@ namespace {
 
 } // namespace
 
+// The SDK minor version the game was built for (0 = unknown). SDK 1.17 changed several structs (OVR_MIN_REQUESTABLE_MINOR_VERSION is 17 in the current
+// header); the real runtime answers an older client in its own layout. A game of 2017 (Lone Echo 1) is such a client.
+static unsigned int g_requestedMinor = 0;
+static bool OldAbi() {
+    return g_requestedMinor != 0 && g_requestedMinor < 17;
+}
+
 OVR_PUBLIC_FUNCTION(ovrResult) ovr_Initialize(const ovrInitParams* inputParams) {
+    g_requestedMinor = 0;
+    if (inputParams && (inputParams->Flags & ovrInit_RequestVersion)) {
+        g_requestedMinor = inputParams->RequestedMinorVersion;
+    }
+    char b[96];
+    sprintf_s(b, sizeof(b), "ovr_Initialize: requested minor version %u%s", g_requestedMinor, OldAbi() ? " (older than 1.17: old struct layouts)" : "");
+    ovrnull::driver::BridgeLog(b);
     return OvrResultWrapper(ovrSuccess);
 }
 
@@ -107,8 +121,7 @@ OVR_PUBLIC_FUNCTION(ovrHmdDesc) ovr_GetHmdDesc(ovrSession session) {
     return hmdDesc;
 }
 
-OVR_PUBLIC_FUNCTION(ovrEyeRenderDesc)
-ovr_GetRenderDesc(ovrSession session, ovrEyeType eyeType, ovrFovPort fov) {
+static ovrEyeRenderDesc GetRenderDescCurrent(ovrSession session, ovrEyeType eyeType, ovrFovPort fov) {
     DECLARE_INTEROP(interop);
     ovrEyeRenderDesc renderDesc{};
     renderDesc.Eye = eyeType;
@@ -121,6 +134,38 @@ ovr_GetRenderDesc(ovrSession session, ovrEyeType eyeType, ovrFovPort fov) {
     renderDesc.HmdToEyePose = interop->GetEyePose(eyeType);
     return renderDesc;
 }
+
+// ovrEyeRenderDesc before SDK 1.17: the eye's offset from the head centre is an ovrVector3f (HmdToEyeViewOffset), not an ovrPosef: 56 bytes, not 72.
+struct ovrEyeRenderDescPre117 {
+    ovrEyeType Eye;
+    ovrFovPort Fov;
+    ovrRecti DistortedViewport;
+    ovrVector2f PixelsPerTanAngleAtCenter;
+    ovrVector3f HmdToEyeViewOffset;
+};
+static_assert(sizeof(ovrEyeRenderDescPre117) == 56, "pre-1.17 ovrEyeRenderDesc");
+
+// The export. A struct return goes through a hidden pointer (x64: the buffer in RCX, handed back in RAX), so the size the caller gave us is the
+// caller's SDK's: write 56 bytes for a pre-1.17 game, 72 for the current layout. Declared here without the header's prototype and exported
+// under the real name (an old game's 56-byte buffer must not be overrun by the 72-byte struct).
+extern "C" void* ovr_GetRenderDescAbi(void* ret, ovrSession session, ovrEyeType eyeType, const ovrFovPort* fov) {
+    const ovrEyeRenderDesc d = GetRenderDescCurrent(session, eyeType, *fov);
+    if (OldAbi()) {
+        ovrEyeRenderDescPre117 o{};
+        o.Eye = d.Eye;
+        o.Fov = d.Fov;
+        o.DistortedViewport = d.DistortedViewport;
+        o.PixelsPerTanAngleAtCenter = d.PixelsPerTanAngleAtCenter;
+        o.HmdToEyeViewOffset = d.HmdToEyePose.Position;
+        memcpy(ret, &o, sizeof(o));
+    } else {
+        memcpy(ret, &d, sizeof(d));
+    }
+    return ret;
+}
+#pragma comment(linker, "/EXPORT:ovr_GetRenderDesc=ovr_GetRenderDescAbi")
+// OVRNull's stubs.cpp (ovr_GetRenderDesc2) calls ovr_GetRenderDesc by name: resolve that reference to the same function (the call convention is the same)
+#pragma comment(linker, "/ALTERNATENAME:ovr_GetRenderDesc=ovr_GetRenderDescAbi")
 
 OVR_PUBLIC_FUNCTION(ovrSizei)
 ovr_GetFovTextureSize(ovrSession session, ovrEyeType eye, ovrFovPort fov, float pixelsPerDisplayPixel) {
