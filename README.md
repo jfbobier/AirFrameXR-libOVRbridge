@@ -22,7 +22,7 @@ Windows + NVIDIA only (like AirFrameXR). MIT licensed.
 
 ## What you need
 
-1. [AirFrameXR](https://github.com/jfbobier/AirFrameXR) at the version this release was built for, set up and connected to your headset: **2.0.2 (IPC version 41)**. Check the version before blaming anything else.
+1. [AirFrameXR](https://github.com/jfbobier/AirFrameXR) at the version this release was built for, set up and connected to your headset: **2.0.3 (IPC version 42)**. Check the version before blaming anything else.
 2. A libovr game on this PC that you can run, whose exe build is in the launcher's table.
 3. This release: `libovr_launch.exe` and `bin\LibOVRRT64_1.dll`, kept together in one folder anywhere.
 
@@ -58,7 +58,7 @@ The launcher's table (`launcher\libovr_launch.cpp`, `Profiles()`) is keyed on th
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Needs Visual Studio 2022 (C++ workload) and git; the first run fetches VirtualDesktop-OpenXR at the pinned commit, its LibOVR headers (Oculus SDK license, not part of this repo) and WIL. Output in `dist\`. `-Debug` keeps the per-frame trace.
+Needs Visual Studio 2026 (C++ workload) and git; the first run fetches VirtualDesktop-OpenXR at the pinned commit, its LibOVR headers (Oculus SDK license, not part of this repo) and WIL. Output in `dist\`. `-Debug` keeps the per-frame trace.
 
 ## Licenses
 

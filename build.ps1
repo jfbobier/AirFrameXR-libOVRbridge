@@ -4,7 +4,7 @@ Builds the bridge DLL (LibOVRRT64_1.dll) and the launcher (libovr_launch.exe) in
   powershell -ExecutionPolicy Bypass -File build.ps1            # release flavour (default)
   powershell -ExecutionPolicy Bypass -File build.ps1 -Debug     # keeps the per-frame debug trace
 
-Needs Visual Studio 2022 with the C++ desktop workload (MSBuild, cl) and git. The shim is built inside a checkout of VirtualDesktop-OpenXR
+Needs Visual Studio 2026 with the C++ desktop workload (MSBuild, cl) and git. The shim is built inside a checkout of VirtualDesktop-OpenXR
 (OVRNull, the null libovr runtime it grows from) at the pinned commit; the checkout, its LibOVR headers submodule and the WIL NuGet package are
 fetched into .\build on the first run. -VdxrDir uses a checkout you already have (it must be at the pinned commit).
 #>
@@ -13,11 +13,9 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $pin = '1a83fec8b5c565b14b06ffa8e1eb7e4768057573'   # mbucchia/VirtualDesktop-OpenXR
 $work = "$here\build"; $dist = "$here\dist"
-$msbuild = 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe'
-if (-not (Test-Path $msbuild)) {
-  $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
-  if ($vs) { $msbuild = $vs } else { throw 'MSBuild (Visual Studio 2022, C++ workload) not found' }
-}
+# Visual Studio 2026 (version 18), as AirFrameXR's own builds
+$msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+if (-not $msbuild) { throw 'MSBuild (Visual Studio 2026, C++ workload) not found' }
 New-Item -ItemType Directory -Force $work, $dist | Out-Null
 
 # ---- the VirtualDesktop-OpenXR checkout (only OVRNull and external\LibOVR are used)
@@ -41,9 +39,10 @@ $dst = "$vdxr\OVRShim"
 New-Item -ItemType Directory -Force $dst | Out-Null
 robocopy "$vdxr\OVRNull" $dst /E /XD bin obj /XF OVRNull.vcxproj OVRNull.vcxproj.user OVRNull.vcxproj.filters /NFL /NDL /NJH /NJS /NP | Out-Null
 Copy-Item "$here\shim\*" $dst -Force -Recurse
-# api.cpp implements ovr_SubmitControllerVibration and the virtual trackers, driver.cpp the audio endpoint strings: drop OVRNull's stubs of those functions
+# api.cpp implements ovr_SubmitControllerVibration and the virtual trackers, driver.cpp the audio endpoint strings and ovr_GetInt (AirFrameXR 2.0.3:
+# "HmdModel", the controller model): drop OVRNull's stubs of those functions
 $stubs = Get-Content "$dst\stubs.cpp" -Raw
-foreach ($fn in 'ovr_GetAudioDeviceOutGuidStr', 'ovr_GetAudioDeviceInGuidStr', 'ovr_SubmitControllerVibration', 'ovr_GetTrackerCount', 'ovr_GetTrackerDesc', 'ovr_GetTrackerPose') {
+foreach ($fn in 'ovr_GetAudioDeviceOutGuidStr', 'ovr_GetAudioDeviceInGuidStr', 'ovr_GetInt', 'ovr_SubmitControllerVibration', 'ovr_GetTrackerCount', 'ovr_GetTrackerDesc', 'ovr_GetTrackerPose') {
   $re = 'OVR_PUBLIC_FUNCTION\([^)]*\)\s*' + $fn + '\(.*?\r?\n\}\r?\n'
   if (-not [regex]::IsMatch($stubs, $re, 'Singleline')) { throw "cannot find $fn in OVRNull\stubs.cpp" }
   $stubs = [regex]::Replace($stubs, $re, '', 'Singleline')
@@ -62,7 +61,8 @@ $buildStart = Get-Date
 Push-Location $vdxr
 $env:CL = if ($Debug) { '' } else { '/DAIRFRAMEXR_RELEASE' }   # the release flavour compiles the per-frame telemetry out
 (Get-Item "$dst\driver.cpp").LastWriteTime = Get-Date
-& $msbuild 'OVRShim\OVRShim.vcxproj' /t:Rebuild /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$vdxr\\" /m /v:minimal /nologo 2>&1 | Out-File -Encoding utf8 "$work\shim_build.log"
+# VDXR's project names the v143 toolset (Visual Studio 2022): it is built with Visual Studio 2026's own (v145), as AirFrameXR's engine is
+& $msbuild 'OVRShim\OVRShim.vcxproj' /t:Rebuild /p:Configuration=Release /p:Platform=x64 "/p:PlatformToolset=v145" "/p:SolutionDir=$vdxr\\" /m /v:minimal /nologo 2>&1 | Out-File -Encoding utf8 "$work\shim_build.log"
 Pop-Location
 $dll = "$vdxr\bin-shim\x64\Release\LibOVRRT64_1.dll"
 if (-not (Test-Path $dll) -or (Get-Item $dll).LastWriteTime -lt $buildStart) { Get-Content "$work\shim_build.log" | Select-String 'error' | Select-Object -First 20; throw 'the shim did not build (see build\shim_build.log)' }
@@ -70,7 +70,7 @@ New-Item -ItemType Directory -Force "$dist\bin" | Out-Null
 Copy-Item $dll "$dist\bin\LibOVRRT64_1.dll" -Force
 
 # ---- the launcher (one file, MSVC)
-$vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+$vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[18.0,19.0)' -products * -property installationPath
 $vcvars = "$vc\VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $vcvars)) { throw 'vcvars64.bat not found' }
 cmd /c "`"$vcvars`" >nul && cl /nologo /O2 /MT /EHsc /W3 /Fo:`"$work\\`" /Fe:`"$dist\libovr_launch.exe`" `"$here\launcher\libovr_launch.cpp`" /link /SUBSYSTEM:CONSOLE" 2>&1 | Out-File -Encoding utf8 "$work\launcher_build.log"
