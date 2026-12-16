@@ -139,12 +139,15 @@ namespace shimlog {
     // Is a host alive to drain the ring? Its heartbeat moves every vsync: unchanged for 2 s = gone (the line then goes to the file itself).
     static bool HostDraining() {
         if (!g_ring || !g_hostAlive) return false;
-        static uint32_t last = 0;
-        static DWORD changed = 0;
+        static std::atomic<uint32_t> last{0};   // (atomics since 2.0.4: every thread that logs passes here)
+        static std::atomic<DWORD> changed{0};
         const uint32_t now = *g_hostAlive;
         const DWORD t = GetTickCount();
-        if (now != last || changed == 0) { last = now; changed = t; }
-        return now != 0 && (t - changed) < 2000;
+        if (now != last.load(std::memory_order_relaxed) || changed.load(std::memory_order_relaxed) == 0) {
+            last.store(now, std::memory_order_relaxed);
+            changed.store(t, std::memory_order_relaxed);
+        }
+        return now != 0 && (t - changed.load(std::memory_order_relaxed)) < 2000;
     }
 
     // A line of the general log is one ring slot: LogSlot::text holds kSlotText characters. A longer message goes out as several consecutive
@@ -190,36 +193,24 @@ namespace shimlog {
         return n;
     }
 
-    // One message into the ring, as the consecutive lines `pieces` describe (one lock for all of them, so no other producer's line lands in
-    // between). True when the ring took it (or counted it as dropped: a full ring is the host not draining, the file would not help).
+    // One message into the ring, as the consecutive lines `pieces` describe: their tickets are reserved in one step (ipc.h LogReserve), so no
+    // other producer's line lands in between, then each line is written and committed. No lock and no wait (IPC 43): this runs on the game's
+    // threads. True when the ring took it (or counted it as dropped: a full ring is the host not draining, the file would not help).
     static bool Push(uint32_t level, const char* comp, const std::string& stamp, const std::string& msg, const Piece* pieces, size_t count) {
         if (!HostDraining()) return false;
         airframexr_ipc::LogRing& r = *g_ring;
-        const uint32_t me = GetTickCount() | 1u;
-        bool locked = false;
-        for (int spin = 0; spin < 20000 && !locked; spin++) {
-            uint32_t exp = 0;
-            if (r.lock.compare_exchange_weak(exp, me)) { locked = true; break; }
-            if (exp != 0 && spin % 256 == 255 && (GetTickCount() - (exp & ~1u)) > 50 && r.lock.compare_exchange_strong(exp, me)) { locked = true; break; }   // a dead owner
-            YieldProcessor();
-        }
-        if (!locked) { r.dropped.fetch_add((uint32_t)count); return true; }
+        uint32_t first = 0;
+        if (!airframexr_ipc::LogReserve(r, (uint32_t)count, first)) return true;
         for (size_t k = 0; k < count; k++) {
-            const uint32_t e = r.enq.load(std::memory_order_relaxed);
-            if (e - r.deq.load(std::memory_order_acquire) >= airframexr_ipc::kLogSlots) {
-                r.dropped.fetch_add(1);
-                continue;
-            }
-            airframexr_ipc::LogSlot& s = r.slot[e % airframexr_ipc::kLogSlots];
+            airframexr_ipc::LogSlot& s = airframexr_ipc::LogSlotOf(r, first + (uint32_t)k);
             s.pid = GetCurrentProcessId();
             s.level = level;
             strncpy_s(s.stamp, sizeof(s.stamp), stamp.c_str(), _TRUNCATE);
             strncpy_s(s.comp, sizeof(s.comp), comp, _TRUNCATE);
             // the piece with its prefix; snprintf cuts at the slot's size and terminates (only a piece beyond kMaxPieces could be longer)
             snprintf(s.text, sizeof(s.text), "%s%.*s", k ? kContinuation : "", (int)pieces[k].len, msg.c_str() + pieces[k].off);
-            r.enq.store(e + 1, std::memory_order_release);
+            airframexr_ipc::LogCommit(r, first + (uint32_t)k);
         }
-        r.lock.store(0, std::memory_order_release);
         return true;
     }
 
@@ -630,6 +621,9 @@ namespace {
                 m_serverThread = {};
             }
             StopPublisher();
+            if (m_ipc.state) {
+                airframexr_ipc::LeaveFrameRing(*m_ipc.state, m_ringToken);   // (after the publisher: nothing of this app is in mid-publication)
+            }
 
             while (!m_swapchains.empty()) {
                 Swapchain* swapchain = (Swapchain*)*m_swapchains.begin();
@@ -2268,6 +2262,13 @@ namespace {
         // app thread when there is no publisher.
         void PublishFrame(uint32_t slot, uint64_t clientTs, double composeStart, double releaseS, const FrameTraceRow& tr,
                           const float renderQ[2][4], bool hasProjection, double displayS) {
+            if (!airframexr_ipc::OwnsFrameRing(*m_ipc.state, m_ringToken)) {
+                // a newer app took the ring (IPC 43): the frame fields are its own now, this app's frames are not sent any more
+                if (!m_ringLost.exchange(true)) {
+                    shimlog::General("INFO", "another app took the stream: this app's frames are no longer sent");
+                }
+                return;
+            }
             auto& s = m_ipc.state->shim;
             const double nowS = QpcSeconds();
             s.lastComposeMs = (float)((nowS - composeStart) * 1000.0);
@@ -2280,7 +2281,6 @@ namespace {
                 m_appTimeS = est;
                 s.appFrameMs = (float)(est * 1000.0);
             }
-            m_lastPublishedSlot = slot;
             {
                 std::lock_guard lock(vdxrinfo::g_mutex);
                 s.gameGpuMsSum = vdxrinfo::g_gameGpuMsSum;   // the sum before the count: a reading over a window is off by one frame at most
@@ -2294,6 +2294,10 @@ namespace {
             s.gateSuppressed = m_gateSuppressed;
             s.frameSeq++; // odd: the host re-reads until it sees the same even value before and after
             MemoryBarrier();
+            // Only now, inside the publication: while the host still reads the frame before this one as stable (frameSeq unchanged), that
+            // frame's slot is still "the last one published" for PickSlot. The host claims a slot (slotBusyMask) before it checks frameSeq,
+            // so the slot is covered by one or the other at every moment (2.0.4; this slot itself stays in m_publishQueue until we return).
+            m_lastPublishedSlot = slot;
             s.frameSlot = slot;
             s.frameClientTsNs = clientTs;
             s.frameSubmitTimeS = QpcSeconds();
@@ -2326,8 +2330,11 @@ namespace {
         uint32_t PickSlot() {
             std::unique_lock lock(m_publishMutex);
             for (int attempt = 0; attempt < 26; attempt++) {
-                const uint32_t busy = m_ipc.state ? *(volatile uint32_t*)&m_ipc.state->host.slotBusyMask : 0;
+                // the last published slot BEFORE the host's mask: a slot that stopped being the last one was claimed by the host before that
+                // (PublishFrame), so a mask read after it shows the claim. The other order could miss both (2.0.4).
                 const uint32_t lastPublished = m_lastPublishedSlot.load();
+                MemoryBarrier();
+                const uint32_t busy = m_ipc.state ? *(volatile uint32_t*)&m_ipc.state->host.slotBusyMask : 0;
                 for (int i = 0; i < airframexr_ipc::kSlots; i++) {
                     const uint32_t s = (m_nextSlot + i) % airframexr_ipc::kSlots;
                     if ((busy & (1u << s)) || s == lastPublished) {
@@ -2961,7 +2968,13 @@ namespace {
                     h.encodeBits == 10 ? "10" : "8", m_displayRate, m_eyeFov[0].LeftTan, m_eyeFov[0].RightTan, m_eyeFov[0].UpTan,
                     m_eyeFov[0].DownTan, m_eyeFov[1].LeftTan, m_eyeFov[1].RightTan, m_eyeFov[1].UpTan, m_eyeFov[1].DownTan);
             MemoryBarrier();
-            m_ipc.state->shim.frameCounter = 0;
+            // This app takes the frame ring (IPC 43, ipc_win.h): it waits a moment for the app before it (the desktop mirror, told to
+            // leave at this app's start) to be gone, then it is the ring's only writer and the frame fields start from a known state. Until
+            // 2.0.4 the counter was set to 0 here and nothing else: a game that had been killed in the middle of a publication left the
+            // sequence odd for this one, and the app before went on writing the same fields for as long as it lived.
+            if (!airframexr_ipc::TakeFrameRing(*m_ipc.state, m_ringToken, 1000)) {
+                shimlog::General("WARN", "the app that was streaming before this one is still running after 1 s: this app takes the stream, the other one's frames are no longer sent");
+            }
         }
 
         std::string GetManufacturerName() const override {
@@ -3454,7 +3467,9 @@ namespace {
         // them (publisher stopping, or the sync wait's 1 s bound), and frames not sent because no ring slot was free (PickSlot kNoSlot)
         std::atomic<uint64_t> m_gpuWaitsOver50ms{0}, m_framesGpuUnfinished{0};
         uint64_t m_framesNoSlot{0};
-        uint64_t m_gateHolds{0}, m_gateSuppressed{0}; // intake gate (WaitForVsync): releases skipped for a standing host queue, standing seen while quiet
+        const uint64_t m_ringToken{airframexr_ipc::RingTokenSelf()};   // this process as the frame ring's writer (ipc.h ringWriter)
+        std::atomic<bool> m_ringLost{false};                            // said once: a newer app took the ring
+        std::atomic<uint64_t> m_gateHolds{0}, m_gateSuppressed{0}; // (atomic since 2.0.4: counted on the app thread, read by the publisher) intake gate (WaitForVsync): releases skipped for a standing host queue, standing seen while quiet
         long long m_gateQuietUntil{0};                 // boundary index until which the gate stays quiet after a skip (its effect is still in flight)
         uint32_t m_nextSlot{0};                    // round-robin position of PickSlot
         std::atomic<uint32_t> m_lastPublishedSlot{0xFFFFFFFFu};

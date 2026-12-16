@@ -15,8 +15,8 @@
 namespace airframexr_ipc {
 
 constexpr uint32_t kMagic = 0x56414C31; // 'VAL1'
-constexpr uint32_t kVersion = 42;   // 42 (2.0.3): the d-pad / View / bumper click bits, HostToShim::controllerModel, ShimToHost::gameGpuMsSum / gameGpuFrames; 41 (refactor): boundaryOffsetMs, headHist, headWaitMs, predictMissingHead, sbsWidth/Height/Format removed; 40 (universal-1.4 candidate): shim.vrGuard; 39 (universal-1.4 Phase B): labIdentity; 38 (1.4-foundation E4): renderCeiling removed
-constexpr int kSlots = 6;   // SBS ring: the host holds up to 2 (newest + encoding), 2 may be in flight on the GPU
+constexpr uint32_t kVersion = 43;   // 43 (2.0.4): the log ring without a lock (LogRing: head / tail, LogSlot::commit), ShimToHost::ringWriter; 42 (2.0.3): the d-pad / View / bumper click bits, HostToShim::controllerModel, ShimToHost::gameGpuMsSum / gameGpuFrames; 41 (refactor): boundaryOffsetMs, headHist, headWaitMs, predictMissingHead, sbsWidth/Height/Format removed; 40 (universal-1.4 candidate): shim.vrGuard; 39 (universal-1.4 Phase B): labIdentity; 38 (1.4-foundation E4): renderCeiling removed
+constexpr int kSlots = 6;   // SBS ring: the host holds up to 3 arrived frames and the ones it reads, 2 may be in flight on the GPU (docs/ARCHITECTURE.md, Buffers)
 
 struct Pose {
     float orientation[4]; // x y z w
@@ -80,7 +80,9 @@ struct HostToShim {
     float colorBrightness, colorContrast, colorSaturation, colorSharpening; // user colour correction (0 = neutral), on the final output
     uint32_t debugOn;              // 1: write the verbose shim log into debugDir
     wchar_t debugDir[260];         // the host's debug session folder (logs/debug/<time>), empty when debug is off
-    uint32_t slotBusyMask;         // bit i: the host holds ring slot i (newest published frame, or being read by its encoder): the shim never renders into it
+    uint32_t slotBusyMask;         // bit i: the host holds ring slot i (newest published frame, or being read by its encoder): the shim never renders into it.
+                                   // 2.0.4: set by the host inside its read of the frame (before it checks frameSeq), kept with frame generation until the GPU
+                                   // has executed the history copy, and cleared by a host that starts (the bits of a host that was killed)
     float runningStartMs;          // > 0: WaitToBeginFrame releases the app appFrameMs + this margin before the next boundary (running start); 0: at the tick
     // Hand pose convention fix: ALVR's controller poses follow its SteamVR driver's (OpenVR Touch) convention; LibOVR's Touch poses
     // differ by a fixed local transform (VDXR's grip/aim offsets were calibrated against the Oculus runtime). Applied per hand as
@@ -164,14 +166,29 @@ struct ShimToHost {
     double gameGpuMsSum;
     uint64_t gameGpuFrames;
     uint32_t vrGuard;              // VR guard findings for the running game (bit 0: NVIDIA Smooth Motion active; bit 1: the repeat pattern seen with the compatibility mode off); reset at the game's start
+    // Who writes the frame fields above (IPC 43): the token of the process whose shim owns the ring, (pid << 32) | the low bits of its
+    // creation time (a pid given to a later process is not the same token); 0 = nobody. One writer at a time: a starting app takes the ring
+    // (ipc_win.h TakeFrameRing), an app that no longer holds it stops publishing. It is what tells a writer that died, possibly in the
+    // middle of a publication, from one that is only slow: the next writer finds the token's process gone and puts frameSeq right.
+    uint64_t ringWriter;
 };
 
 // The shim's log lines travel to the host (its writer thread owns every log file: no disk write on the game's threads, no concurrent appends,
 // the lines survive a game crash because they are already in shared memory). Many producers (the shim's threads, and the shims of several games), one
-// consumer (the host). A producer takes the small spin lock (an owner stale for 50 ms is taken over: it died holding it), copies its line in and
-// publishes it by moving `enq`; a full ring or a lock that stays busy drops the line and counts it. The host reads from `deq` up to `enq`.
+// consumer (the host).
+//
+// No lock (IPC 43, 2.0.4). A producer reserves the tickets of its message's lines by moving `head` with a compare-exchange (it never waits
+// for another producer, and the lines of one message stay together), writes each line into its slot (ticket % kLogSlots) and commits it by
+// storing ticket + 1 in the slot's `commit`. The host takes the lines in ticket order from `tail`. A line reserved and not committed (its
+// producer is in the middle of it, or died there) holds back the ones behind it until the host gives it up (kLogGiveUpS) and counts it
+// lost. A full ring refuses the whole message and counts its lines. LogReserve / LogCommit / LogTake below are the protocol, compiled by
+// both sides (harness/ipc_reader_check.py runs them with several producers and a producer that dies).
+// Until IPC 42 the producers took a spin lock in this block: a game's thread could spin on it for up to 20,000 turns behind a producer that
+// had been descheduled, and a lock taken over from an owner "stale for 50 ms" let two producers write the same slot (audit 2026-12-16, R10).
 constexpr uint32_t kLogSlots = 256;
+constexpr double kLogGiveUpS = 0.5;   // far above any write of one line (microseconds), under the time a lost line is noticed
 struct LogSlot {
+    std::atomic<uint32_t> commit;   // ticket + 1 once the line of that ticket is whole; any other value: not written yet
     uint32_t pid;
     uint32_t level;        // 0 error, 1 warn, 2 info, 3 verbose, 4 debug
     char stamp[24];        // "yyyy-mm-dd hh:mm:ss.mmm" (local time, taken by the producer)
@@ -179,13 +196,69 @@ struct LogSlot {
     char text[192];        // the message; the shim sends a longer one as several consecutive lines ("... " continuations)
 };
 struct LogRing {
-    std::atomic<uint32_t> lock;      // 0 free, else the owner's tick count (GetTickCount | 1)
-    std::atomic<uint32_t> enq;       // lines published (slot index = enq % kLogSlots)
-    std::atomic<uint32_t> deq;       // lines the host has taken
-    std::atomic<uint32_t> dropped;   // lines lost (ring full, lock busy)
+    std::atomic<uint32_t> head;      // tickets handed out to producers (a line's slot index = ticket % kLogSlots)
+    std::atomic<uint32_t> tail;      // tickets the host has taken, or given up
+    std::atomic<uint32_t> dropped;   // lines lost: the ring was full (counted by the producer), never committed (by the host)
+    uint32_t pad;
     LogSlot slot[kLogSlots];
 };
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "the log ring is shared between processes");
+
+// Producer: the tickets of `count` consecutive lines (first .. first + count - 1), or false when the ring has no room for all of them
+// (the host is not draining: the lines are counted lost). Never waits: the loop only goes round again when another producer took tickets
+// in between.
+inline bool LogReserve(LogRing& r, uint32_t count, uint32_t& first) {
+    uint32_t h = r.head.load(std::memory_order_relaxed);
+    for (;;) {
+        if (count > kLogSlots || h - r.tail.load(std::memory_order_acquire) + count > kLogSlots) {
+            r.dropped.fetch_add(count, std::memory_order_relaxed);
+            return false;
+        }
+        if (r.head.compare_exchange_weak(h, h + count, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            first = h;
+            return true;
+        }
+    }
+}
+// Producer: the slot of a reserved ticket (to fill), then the line of that ticket is whole.
+inline LogSlot& LogSlotOf(LogRing& r, uint32_t ticket) { return r.slot[ticket % kLogSlots]; }
+inline void LogCommit(LogRing& r, uint32_t ticket) { LogSlotOf(r, ticket).commit.store(ticket + 1, std::memory_order_release); }
+
+// Consumer (one: the host). Its own note of the uncommitted line it is waiting for.
+struct LogWait {
+    bool waiting = false;
+    uint32_t ticket = 0;
+    double sinceS = 0.0;
+};
+// Consumer: the next line in ticket order, copied into the out fields (stamp 24, comp 32, text 192 bytes, as LogSlot). 1 = a line was
+// taken, 0 = nothing to take now (the ring is empty, or the next line is not committed yet). `nowS`: any monotonic clock in seconds.
+inline int LogTake(LogRing& r, LogWait& w, double nowS, uint32_t* level, uint32_t* pid, char* stamp, char* comp, char* text) {
+    for (;;) {
+        const uint32_t t = r.tail.load(std::memory_order_relaxed);
+        if (t == r.head.load(std::memory_order_acquire)) { w.waiting = false; return 0; }
+        const LogSlot& s = LogSlotOf(r, t);
+        if (s.commit.load(std::memory_order_acquire) == t + 1) {
+            *level = s.level; *pid = s.pid;
+            for (int k = 0; k < (int)sizeof s.stamp; k++) stamp[k] = s.stamp[k];
+            for (int k = 0; k < (int)sizeof s.comp; k++) comp[k] = s.comp[k];
+            for (int k = 0; k < (int)sizeof s.text; k++) text[k] = s.text[k];
+            stamp[sizeof s.stamp - 1] = 0; comp[sizeof s.comp - 1] = 0; text[sizeof s.text - 1] = 0;
+            // (no producer writes this slot while `tail` stands on its ticket: the next ticket for it is kLogSlots ahead, beyond what a
+            // full ring hands out. Only a producer given up earlier, back from the dead with an old ticket, could: if the commit no
+            // longer stands after the copy, the copy is not used and the line goes through the give-up below.)
+            if (s.commit.load(std::memory_order_acquire) == t + 1) {
+                r.tail.store(t + 1, std::memory_order_release);
+                w.waiting = false;
+                return 1;
+            }
+        }
+        if (!w.waiting || w.ticket != t) { w.waiting = true; w.ticket = t; w.sinceS = nowS; return 0; }
+        if (nowS - w.sinceS < kLogGiveUpS) return 0;
+        r.dropped.fetch_add(1, std::memory_order_relaxed);   // its producer died in the middle of it: given up, the lines behind it go on
+        r.tail.store(t + 1, std::memory_order_release);
+        w.waiting = false;
+    }
+}
 
 struct IpcState {
     uint32_t magic;
