@@ -22,7 +22,7 @@ Windows + NVIDIA only (like AirFrameXR). MIT licensed.
 
 ## What you need
 
-1. [AirFrameXR](https://github.com/jfbobier/AirFrameXR) at the version this release was built for, set up and connected to your headset: **2.0.4 (IPC version 43)**. Check the version before blaming anything else.
+1. [AirFrameXR](https://github.com/jfbobier/AirFrameXR) at the version this release was built for, set up and connected to your headset: **2.0.5 or 2.0.4 (IPC version 43)**. Check the version before blaming anything else.
 2. A libovr game on this PC that you can run, whose exe build is in the launcher's table.
 3. This release: `libovr_launch.exe` and `bin\LibOVRRT64_1.dll`, kept together in one folder anywhere.
 
