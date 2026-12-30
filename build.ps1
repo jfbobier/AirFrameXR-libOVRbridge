@@ -14,7 +14,7 @@ $here = $PSScriptRoot
 $pin = '1a83fec8b5c565b14b06ffa8e1eb7e4768057573'   # mbucchia/VirtualDesktop-OpenXR
 $work = "$here\build"; $dist = "$here\dist"
 # Visual Studio 2026 (version 18), as AirFrameXR's own builds
-$msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+$msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -version "[18.0,19.0)" -requires Microsoft.Component.MSBuild -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
 if (-not $msbuild) { throw 'MSBuild (Visual Studio 2026, C++ workload) not found' }
 New-Item -ItemType Directory -Force $work, $dist | Out-Null
 
@@ -70,7 +70,7 @@ New-Item -ItemType Directory -Force "$dist\bin" | Out-Null
 Copy-Item $dll "$dist\bin\LibOVRRT64_1.dll" -Force
 
 # ---- the launcher (one file, MSVC)
-$vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[18.0,19.0)' -products * -property installationPath
+$vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -version "[18.0,19.0)" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 $vcvars = "$vc\VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $vcvars)) { throw 'vcvars64.bat not found' }
 cmd /c "`"$vcvars`" >nul && cl /nologo /O2 /MT /EHsc /W3 /Fo:`"$work\\`" /Fe:`"$dist\libovr_launch.exe`" `"$here\launcher\libovr_launch.cpp`" /link /SUBSYSTEM:CONSOLE" 2>&1 | Out-File -Encoding utf8 "$work\launcher_build.log"
